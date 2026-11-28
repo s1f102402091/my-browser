@@ -1,11 +1,13 @@
 //! HTTP/1.1 のメッセージの読み書き (本の `URL.request` のうち、ソケットに書いて読む部分)。
 //!
-//! 接続先の決定や TLS は扱わない。渡された `Read + Write` なストリームにリクエストを書き、
-//! レスポンスを読むことだけを受け持つ。
+//! 接続先の決定や TLS、接続の使い回しは扱わない (`client` モジュールが受け持つ)。
+//! 渡されたストリームにリクエストを書き、レスポンスを読むことだけを受け持つ。
 
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
+
+use crate::compression::{Coding, Decoder};
 
 /// User-Agent ヘッダの値 (例: `my-browser/0.1.0`)。バージョンは Cargo.toml から埋め込む。
 ///
@@ -17,6 +19,10 @@ const USER_AGENT: &str = concat!("my-browser/", env!("CARGO_PKG_VERSION"));
 /// 改行を送ってこないサーバーなどに、際限なくメモリを使わせないため。
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
+/// 本文の大きさの上限 (Issue #5)。圧縮を展開した後の大きさにも使う。
+/// 際限なくデータを送ってくるサーバーや圧縮爆弾に、メモリを使い切らせないため。
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// サーバーから受け取ったレスポンス。
 #[derive(Debug)]
 pub struct Response {
@@ -24,7 +30,10 @@ pub struct Response {
     pub status: u16,
     pub headers: Headers,
     /// 転送のための符号化 (チャンク転送など) を戻したあとの本文。
+    /// Content-Encoding による圧縮は、まだ戻していない (`decode_content` で戻す)。
     pub body: Vec<u8>,
+    /// 読み終えた後も、同じ接続で次のリクエストを送れるか (練習問題 1-6)。
+    pub keep_alive: bool,
 }
 
 /// レスポンスヘッダ。
@@ -67,6 +76,16 @@ impl Headers {
         }
     }
 
+    /// テスト用に、名前と値の組からヘッダを作る。
+    #[cfg(test)]
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        let mut headers = Self::default();
+        for (name, value) in pairs {
+            headers.append(name, value);
+        }
+        headers
+    }
+
     /// 折り返された行 (obs-fold) の続きを、`index` の位置のヘッダの値に空白 1 つでつなぐ。
     fn continue_value(&mut self, index: usize, continuation: &str) {
         if !continuation.is_empty() {
@@ -79,12 +98,33 @@ impl Headers {
 
 /// GET リクエストを送り、レスポンスを読む。
 ///
+/// `conn` は接続を `BufReader` で包んだもの。keep-alive で接続を使い回すとき、
+/// 読み込み用のバッファも一緒に持ち越せるよう、`BufReader` ごと受け取る。
 /// `host` は Host ヘッダの値 (既定以外のポートなら `host:port`)、
 /// `path` はリクエストするパスとクエリ (例: `/search?q=rust`)。
-pub fn get(mut stream: impl Read + Write, host: &str, path: &str) -> Result<Response, HttpError> {
-    stream.write_all(request_text(host, path).as_bytes())?;
-    stream.flush()?;
-    read_response(&mut BufReader::new(stream))
+pub fn get<S: Read + Write>(
+    conn: &mut BufReader<S>,
+    host: &str,
+    path: &str,
+) -> Result<Response, HttpError> {
+    let stream = conn.get_mut();
+    let sent = stream
+        .write_all(request_text(host, path).as_bytes())
+        .and_then(|()| stream.flush());
+    // レスポンスを 1 バイトも受け取る前の失敗は `NoResponse` として区別する。
+    // 使い回した接続をサーバーが閉じていたときに、送り直してよいか判断するため
+    sent.map_err(HttpError::NoResponse)?;
+    match conn.fill_buf() {
+        Ok([]) => {
+            return Err(HttpError::NoResponse(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "レスポンスを受け取る前に接続が閉じられた",
+            )));
+        }
+        Ok(_) => {}
+        Err(err) => return Err(HttpError::NoResponse(err)),
+    }
+    read_response(conn)
 }
 
 /// GET リクエストの文字列を組み立てる。
@@ -92,10 +132,12 @@ fn request_text(host: &str, path: &str) -> String {
     // 送るヘッダの一覧。ヘッダを増やすときはここに足す (練習問題 1-1)
     let headers = [
         ("Host", host),
-        // HTTP/1.1 は既定で接続を使い回すので、1 回の応答で閉じてもらう
-        // (使い回しは練習問題 1-6 で扱う)
-        ("Connection", "close"),
+        // 同じ接続で次のリクエストも送る (練習問題 1-6)。HTTP/1.1 の既定の動作だが、明示する
+        ("Connection", "keep-alive"),
         ("User-Agent", USER_AGENT),
+        // gzip で圧縮して送ってもらう (練習問題 1-9)。deflate も展開できるが、
+        // サーバーによって形式 (zlib のヘッダの有無) が揺れるので、頼むのは gzip だけにする
+        ("Accept-Encoding", "gzip"),
     ];
     let mut request = format!("GET {path} HTTP/1.1\r\n");
     for (name, value) in headers {
@@ -114,12 +156,19 @@ fn read_response(reader: &mut impl BufRead) -> Result<Response, HttpError> {
     let mut line = Vec::new();
     let mut budget = MAX_HEADER_BYTES;
 
-    let (status, headers) = loop {
-        read_line(reader, &mut line, &mut budget, "ステータス行")?;
-        let status = parse_status_line(&String::from_utf8_lossy(&line))?;
+    let (status_line, headers) = loop {
+        // 使い回した接続では、前のレスポンスの後ろに余分な改行が届いていることがあるので、
+        // ステータス行の前の空行は読み飛ばす (上限 `budget` の中で)
+        loop {
+            read_line(reader, &mut line, &mut budget, "ステータス行")?;
+            if !line.is_empty() {
+                break;
+            }
+        }
+        let status_line = parse_status_line(&String::from_utf8_lossy(&line))?;
         // 101 の後ろは HTTP ではない別のプロトコルになる。`Upgrade` を送っていないのに
         // 切り替えられたら、続きを HTTP として読んでも意味がない
-        if status == 101 {
+        if status_line.status == 101 {
             return Err(HttpError::MalformedResponse(
                 "要求していないプロトコルの切り替え (101)".to_owned(),
             ));
@@ -128,23 +177,36 @@ fn read_response(reader: &mut impl BufRead) -> Result<Response, HttpError> {
         // 1xx (103 Early Hints など) は途中経過の知らせなので読み飛ばし、
         // 最終的なレスポンスを待つ (RFC 9110 15.2 節)。
         // 上限 `budget` は共有しているので、1xx を送り続けられても止まる
-        if !(100..200).contains(&status) {
-            break (status, headers);
+        if !(100..200).contains(&status_line.status) {
+            break (status_line, headers);
         }
     };
 
-    let body = read_body(reader, status, &headers)?;
+    let (body, framed) = read_body(reader, status_line.status, &headers)?;
+    // 接続を使い回せるのは、本文の終わりが接続を閉じなくても分かり、サーバーが閉じると
+    // 言っていないときだけ。HTTP/1.0 は既定で閉じるので使い回さない (RFC 9112 9.3 節)
+    let keep_alive =
+        status_line.is_http11 && framed && !has_token(headers.get("connection"), "close");
     Ok(Response {
-        status,
+        status: status_line.status,
         headers,
         body,
+        keep_alive,
     })
 }
 
-/// ステータス行 (例: `HTTP/1.1 200 OK`) からステータスコードを取り出す。
+/// ステータス行のうち、使う部分。
+struct StatusLine {
+    /// ステータスコード (例: 200)。
+    status: u16,
+    /// HTTP/1.1 のレスポンスか (HTTP/1.0 では接続を使い回さない)。
+    is_http11: bool,
+}
+
+/// ステータス行 (例: `HTTP/1.1 200 OK`) を解析する。
 ///
-/// 本では `version, status, explanation` に分けるが、使うのはステータスコードだけ。
-fn parse_status_line(line: &str) -> Result<u16, HttpError> {
+/// 本では `version, status, explanation` に分けるが、説明の部分 (`OK`) は使わない。
+fn parse_status_line(line: &str) -> Result<StatusLine, HttpError> {
     let mut parts = line.splitn(3, ' ');
     let version = parts.next().unwrap_or_default();
     let status = parts.next().unwrap_or_default();
@@ -156,7 +218,20 @@ fn parse_status_line(line: &str) -> Result<u16, HttpError> {
             "ステータス行が不正: {line}"
         )));
     }
-    Ok(status.parse().expect("3 桁の数字は u16 に収まる"))
+    Ok(StatusLine {
+        status: status.parse().expect("3 桁の数字は u16 に収まる"),
+        is_http11: version == "HTTP/1.1",
+    })
+}
+
+/// `, ` で区切られたヘッダの値 (例: `keep-alive, close`) に `token` が含まれるか
+/// (大文字・小文字は区別しない)。
+fn has_token(value: Option<&str>, token: &str) -> bool {
+    value.is_some_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+    })
 }
 
 /// 空行までのヘッダ行を読む。`what` はエラーメッセージに使う名前 (ヘッダかトレーラーか)。
@@ -192,49 +267,183 @@ fn read_headers(
 }
 
 /// ヘッダに従って本文を読む (本文の長さの決め方は RFC 9112 6.3 節)。
+///
+/// 戻り値の `bool` は、接続を閉じなくても本文の終わりが分かったか (接続を使い回せるか)。
 fn read_body(
     reader: &mut impl BufRead,
     status: u16,
     headers: &Headers,
-) -> Result<Vec<u8>, HttpError> {
+) -> Result<(Vec<u8>, bool), HttpError> {
     // 204 No Content と 304 Not Modified には本文がない
     if status == 204 || status == 304 {
-        return Ok(Vec::new());
-    }
-    // 圧縮にはまだ対応していない (練習問題 1-9 で対応する)
-    if let Some(value) = headers.get("content-encoding") {
-        return Err(HttpError::UnsupportedEncoding {
-            header: "content-encoding",
-            value: value.to_owned(),
-        });
+        return Ok((Vec::new(), true));
     }
 
     let mut body = Vec::new();
+    // Transfer-Encoding は Content-Length より優先する
     if let Some(value) = headers.get("transfer-encoding") {
-        // 転送のための符号化はチャンク転送だけに対応する (`gzip, chunked` などは練習問題 1-9)
-        if !value.eq_ignore_ascii_case("chunked") {
-            return Err(HttpError::UnsupportedEncoding {
-                header: "transfer-encoding",
-                value: value.to_owned(),
-            });
+        let codings = parse_transfer_codings(value)?;
+        // 最後がチャンク転送でなければ、接続が閉じるまでが本文 (RFC 9112 6.3 節の 4)
+        let framed = if codings.chunked {
+            read_chunked(reader, &mut body)?;
+            true
+        } else {
+            read_to_close(reader, &mut body)?;
+            false
+        };
+        // 圧縮は、かけた順の逆に戻す (`gzip, chunked` なら、チャンクをつないでから gzip を展開する)
+        for &coding in codings.compressions.iter().rev() {
+            body = decode(coding, &body)?;
         }
-        // Transfer-Encoding は Content-Length より優先する
-        read_chunked(reader, &mut body)?;
-    } else if let Some(value) = headers.get("content-length") {
+        return Ok((body, framed));
+    }
+    if let Some(value) = headers.get("content-length") {
         let length = parse_content_length(value)?;
+        if length > MAX_BODY_BYTES as u64 {
+            return Err(HttpError::BodyTooLarge);
+        }
         // 申告された長さで先に領域を確保しない。巨大な値を申告されても、
         // 実際に届いた分だけ伸ばしていけばメモリを使い切らない
-        let read = reader.by_ref().take(length).read_to_end(&mut body)?;
-        if (read as u64) < length {
+        read_limited(&mut reader.by_ref().take(length), &mut body, HttpError::Io)?;
+        if (body.len() as u64) < length {
             return Err(HttpError::MalformedResponse(
                 "本文の途中で接続が切れた".to_owned(),
             ));
         }
-    } else {
-        // 長さの情報がなければ、接続が閉じるまでが本文
-        reader.read_to_end(&mut body)?;
+        return Ok((body, true));
     }
-    Ok(body)
+    // 長さの情報がなければ、接続が閉じるまでが本文
+    read_to_close(reader, &mut body)?;
+    Ok((body, false))
+}
+
+/// 接続が閉じるまでを本文として `body` に読む。
+fn read_to_close(reader: &mut impl BufRead, body: &mut Vec<u8>) -> Result<(), HttpError> {
+    read_limited(reader, body, HttpError::Io)
+}
+
+/// `reader` を最後まで読み、`out` に書き足す。`out` が本文の上限を超えそうになったら、
+/// その時点で打ち切ってエラーにする。読むときの失敗は `io_error` で `HttpError` にする。
+///
+/// `read_to_end` は、領域がいっぱいになると (続きがあるか分からなくても) 容量を倍に伸ばすので、
+/// 上限ちょうどの大きさを読むだけで上限の 2 倍を確保することがある。ここでは、容量も上限を
+/// 超えないように伸ばす。
+fn read_limited(
+    reader: &mut impl Read,
+    out: &mut Vec<u8>,
+    io_error: fn(io::Error) -> HttpError,
+) -> Result<(), HttpError> {
+    let mut chunk = [0; 8 * 1024];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_error(err)),
+        };
+        // 呼び出し元は上限以下の `out` を渡すので、引き算で桁あふれしない
+        if read > MAX_BODY_BYTES - out.len() {
+            return Err(HttpError::BodyTooLarge);
+        }
+        if out.capacity() - out.len() < read {
+            // ふつうの `Vec` と同じく倍に伸ばすが、上限を超えない大きさにとどめる
+            let wanted = out
+                .capacity()
+                .saturating_mul(2)
+                .clamp(out.len() + read, MAX_BODY_BYTES);
+            out.reserve_exact(wanted - out.len());
+        }
+        out.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Transfer-Encoding の値 (例: `gzip, chunked`) を解析した結果。
+struct TransferCodings {
+    /// チャンク転送の前にかけた圧縮 (かけた順)。ヘッダの値を読む行バッファは
+    /// 次の読み込みで上書きされうるので、借用せず `Vec` に移して持つ (ふつうは空か 1 つ)。
+    compressions: Vec<Coding>,
+    /// 最後がチャンク転送か。
+    chunked: bool,
+}
+
+/// Transfer-Encoding の値を解析する。
+///
+/// チャンク転送は最後にだけ書ける (RFC 9112 6.1 節)。それ以外は展開できる圧縮でなければエラーにする。
+fn parse_transfer_codings(value: &str) -> Result<TransferCodings, HttpError> {
+    let mut names: Vec<&str> = value.split(',').map(str::trim).collect();
+    let chunked = names
+        .last()
+        .is_some_and(|name| name.eq_ignore_ascii_case("chunked"));
+    if chunked {
+        names.pop();
+    }
+    let mut compressions = Vec::new();
+    for name in names {
+        if name.eq_ignore_ascii_case("chunked") {
+            return Err(HttpError::MalformedResponse(format!(
+                "チャンク転送が最後に指定されていない: {value}"
+            )));
+        }
+        let coding = Coding::from_name(name).ok_or_else(|| HttpError::UnsupportedEncoding {
+            header: "transfer-encoding",
+            value: value.to_owned(),
+        })?;
+        compressions.push(coding);
+    }
+    Ok(TransferCodings {
+        compressions,
+        chunked,
+    })
+}
+
+/// 本文にかかっている圧縮 (Content-Encoding) を、かけた順に返す。ヘッダがなければ空。
+///
+/// 展開できない形式 (`br` など) があればエラーにする。
+/// 戻り値は、キャッシュの項目としてレスポンスより長く持つので `Vec` にする。
+pub fn content_codings(headers: &Headers) -> Result<Vec<Coding>, HttpError> {
+    let Some(value) = headers.get("content-encoding") else {
+        return Ok(Vec::new());
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        // `identity` は「圧縮していない」という意味
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("identity"))
+        .map(|name| {
+            Coding::from_name(name).ok_or_else(|| HttpError::UnsupportedEncoding {
+                header: "content-encoding",
+                value: value.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Content-Encoding による圧縮を、かけた順の逆に戻す (練習問題 1-9)。
+///
+/// 圧縮がかかっていなければ、`body` をそのまま写して返す。
+pub fn decode_content(codings: &[Coding], body: &[u8]) -> Result<Vec<u8>, HttpError> {
+    let Some((&last, rest)) = codings.split_last() else {
+        return Ok(body.to_vec());
+    };
+    let mut decoded = decode(last, body)?;
+    for &coding in rest.iter().rev() {
+        decoded = decode(coding, &decoded)?;
+    }
+    Ok(decoded)
+}
+
+/// 本文の上限の大きさまで展開する。
+///
+/// 大きさを数えながら展開するので、小さなデータが巨大に膨らむ「圧縮爆弾」を受け取っても、
+/// 上限を超えた時点で止まる。
+fn decode(coding: Coding, data: &[u8]) -> Result<Vec<u8>, HttpError> {
+    let mut decoded = Vec::new();
+    read_limited(
+        &mut Decoder::new(coding, data),
+        &mut decoded,
+        HttpError::Decode,
+    )?;
+    Ok(decoded)
 }
 
 /// Content-Length の値を解析する。
@@ -280,9 +489,14 @@ fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>) -> Result<(), Htt
         if size == 0 {
             break;
         }
+        // `body` は上限以下なので、引き算で桁あふれしない
+        if size > (MAX_BODY_BYTES - body.len()) as u64 {
+            return Err(HttpError::BodyTooLarge);
+        }
         // Content-Length と同じく、申告されたサイズで先に領域を確保しない
-        let read = reader.by_ref().take(size).read_to_end(body)?;
-        if (read as u64) < size {
+        let before = body.len();
+        read_limited(&mut reader.by_ref().take(size), body, HttpError::Io)?;
+        if ((body.len() - before) as u64) < size {
             return Err(HttpError::MalformedResponse(
                 "チャンクの途中で接続が切れた".to_owned(),
             ));
@@ -357,17 +571,25 @@ fn read_line(
 /// 説明の文字列は借用せず `String` で持つ。
 #[derive(Debug)]
 pub enum HttpError {
+    /// レスポンスを 1 バイトも受け取る前に失敗した (使い回した接続を、サーバーが
+    /// 閉じていたときなど)。
+    NoResponse(io::Error),
     /// 送受信の失敗。
     Io(io::Error),
     /// HTTP のレスポンスとして解釈できない。
     MalformedResponse(String),
     /// まだ対応していない転送方式・圧縮方式。
     UnsupportedEncoding { header: &'static str, value: String },
+    /// 本文 (圧縮を展開した後を含む) が上限より大きい。
+    BodyTooLarge,
+    /// 圧縮された本文が壊れていて、展開できない。
+    Decode(io::Error),
 }
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoResponse(_) => write!(f, "サーバーから応答を受け取れませんでした"),
             Self::Io(_) => write!(f, "サーバーとの通信に失敗しました"),
             Self::MalformedResponse(reason) => {
                 write!(f, "不正なレスポンスです ({reason})")
@@ -375,6 +597,12 @@ impl fmt::Display for HttpError {
             Self::UnsupportedEncoding { header, value } => {
                 write!(f, "未対応のエンコーディングです ({header}: {value})")
             }
+            Self::BodyTooLarge => write!(
+                f,
+                "本文が大きすぎます (上限 {} MiB)",
+                MAX_BODY_BYTES / 1024 / 1024
+            ),
+            Self::Decode(_) => write!(f, "圧縮された本文を展開できませんでした"),
         }
     }
 }
@@ -382,8 +610,10 @@ impl fmt::Display for HttpError {
 impl Error for HttpError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io(err) => Some(err),
-            Self::MalformedResponse(_) | Self::UnsupportedEncoding { .. } => None,
+            Self::NoResponse(err) | Self::Io(err) | Self::Decode(err) => Some(err),
+            Self::MalformedResponse(_) | Self::UnsupportedEncoding { .. } | Self::BodyTooLarge => {
+                None
+            }
         }
     }
 }
@@ -397,6 +627,7 @@ impl From<io::Error> for HttpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compression;
 
     fn read(response: &[u8]) -> Result<Response, HttpError> {
         read_response(&mut &response[..])
@@ -413,8 +644,9 @@ mod tests {
             format!(
                 "GET /a?b=c HTTP/1.1\r\n\
                  Host: example.org\r\n\
-                 Connection: close\r\n\
+                 Connection: keep-alive\r\n\
                  User-Agent: my-browser/{}\r\n\
+                 Accept-Encoding: gzip\r\n\
                  \r\n",
                 env!("CARGO_PKG_VERSION")
             )
@@ -443,13 +675,17 @@ mod tests {
         }
     }
 
+    fn mock(response: &'static [u8]) -> MockStream {
+        MockStream {
+            response: io::Cursor::new(response),
+            written: Vec::new(),
+        }
+    }
+
     #[test]
     fn get_writes_request_and_reads_response() {
-        let mut stream = MockStream {
-            response: io::Cursor::new(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope"),
-            written: Vec::new(),
-        };
-        let response = get(&mut stream, "example.org:8080", "/").unwrap();
+        let mut stream = mock(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope");
+        let response = get(&mut BufReader::new(&mut stream), "example.org:8080", "/").unwrap();
 
         assert_eq!(response.status, 404);
         assert_eq!(response.body, b"nope");
@@ -461,12 +697,51 @@ mod tests {
     }
 
     #[test]
+    fn get_reports_missing_response_separately() {
+        // 1 バイトも返ってこないまま閉じられた
+        let mut stream = mock(b"");
+        assert!(matches!(
+            get(&mut BufReader::new(&mut stream), "example.org", "/"),
+            Err(HttpError::NoResponse(_))
+        ));
+        // 途中まで返ってきたなら、ふつうの不正なレスポンス
+        let mut stream = mock(b"HTTP/1.1 200");
+        assert!(matches!(
+            get(&mut BufReader::new(&mut stream), "example.org", "/"),
+            Err(HttpError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
     fn reads_status_headers_and_body() {
         let response =
             read(b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n<p>hi</p>").unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.headers.get("content-type"), Some("text/html"));
         assert_eq!(response.body, b"<p>hi</p>");
+    }
+
+    #[test]
+    fn decides_whether_connection_can_be_reused() {
+        let keep_alive = |response: &[u8]| read(response).unwrap().keep_alive;
+        // 本文の終わりが分かる
+        assert!(keep_alive(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        ));
+        assert!(keep_alive(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ));
+        assert!(keep_alive(b"HTTP/1.1 304 Not Modified\r\n\r\n"));
+        // 接続が閉じるまでが本文
+        assert!(!keep_alive(b"HTTP/1.1 200 OK\r\n\r\nok"));
+        // サーバーが閉じると言っている
+        assert!(!keep_alive(
+            b"HTTP/1.1 200 OK\r\nConnection: Keep-Alive, Close\r\nContent-Length: 2\r\n\r\nok"
+        ));
+        // HTTP/1.0 は使い回さない
+        assert!(!keep_alive(
+            b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok"
+        ));
     }
 
     #[test]
@@ -609,31 +884,164 @@ mod tests {
         assert_eq!(body(b"HTTP/1.1 204 No Content\r\n\r\nignored"), "");
     }
 
+    /// `head` の後ろに `body` をつないだレスポンス。
+    fn response_with(head: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut response = head.to_vec();
+        response.extend_from_slice(body);
+        response
+    }
+
     #[test]
-    fn rejects_unsupported_encodings() {
-        let response = b"HTTP/1.1 200 OK\r\nContent-Encoding:  gzip \r\n\r\n";
-        assert!(matches!(
-            read(response),
-            Err(HttpError::UnsupportedEncoding { header: "content-encoding", value })
-                if value == "gzip"
-        ));
+    fn decodes_gzip_transfer_encoding() {
+        let gzipped = compression::gzip(b"Hello, gzip");
+        let mut chunked = format!("{:x}\r\n", gzipped.len()).into_bytes();
+        chunked.extend_from_slice(&gzipped);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let response = response_with(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: GZIP , chunked\r\n\r\n",
+            &chunked,
+        );
+        let response = read(&response).unwrap();
+        assert_eq!(response.body, b"Hello, gzip");
+        assert!(response.keep_alive);
 
-        // ヘッダ名と `:` の間に空白があっても見逃さない
-        let response = b"HTTP/1.1 200 OK\r\nContent-Encoding : gzip\r\n\r\n";
-        assert!(matches!(
-            read(response),
-            Err(HttpError::UnsupportedEncoding {
-                header: "content-encoding",
-                ..
-            })
-        ));
+        // チャンク転送でなければ、接続が閉じるまでが本文
+        let response = response_with(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            &gzipped,
+        );
+        let response = read(&response).unwrap();
+        assert_eq!(response.body, b"Hello, gzip");
+        assert!(!response.keep_alive);
+    }
 
-        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+    #[test]
+    fn rejects_unsupported_transfer_encodings() {
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n";
         assert!(matches!(
             read(response),
             Err(HttpError::UnsupportedEncoding { header: "transfer-encoding", value })
-                if value == "gzip, chunked"
+                if value == "br, chunked"
         ));
+        // チャンク転送は最後にだけ書ける
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n";
+        assert!(matches!(
+            read(response),
+            Err(HttpError::MalformedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn content_encoding_is_left_for_later() {
+        // 本文を読む段階では展開しない (キャッシュには圧縮されたまま入れるため)
+        let gzipped = compression::gzip(b"<p>hi</p>");
+        let response = response_with(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                gzipped.len()
+            )
+            .as_bytes(),
+            &gzipped,
+        );
+        let response = read(&response).unwrap();
+        assert_eq!(response.body, gzipped);
+
+        let codings = content_codings(&response.headers).unwrap();
+        assert_eq!(codings, [Coding::Gzip]);
+        assert_eq!(
+            decode_content(&codings, &response.body).unwrap(),
+            b"<p>hi</p>"
+        );
+    }
+
+    #[test]
+    fn parses_content_encodings() {
+        let codings = |value: &[u8]| {
+            let response = response_with(b"HTTP/1.1 204 No Content\r\n", value);
+            content_codings(&read(&response).unwrap().headers)
+        };
+        assert_eq!(codings(b"\r\n").unwrap(), []);
+        assert_eq!(codings(b"Content-Encoding: identity\r\n\r\n").unwrap(), []);
+        assert_eq!(
+            codings(b"Content-Encoding: deflate, X-Gzip\r\n\r\n").unwrap(),
+            [Coding::Deflate, Coding::Gzip]
+        );
+        // ヘッダ名と `:` の間に空白があっても見逃さない
+        assert!(matches!(
+            codings(b"Content-Encoding : br\r\n\r\n"),
+            Err(HttpError::UnsupportedEncoding { header: "content-encoding", value })
+                if value == "br"
+        ));
+    }
+
+    #[test]
+    fn decodes_content_in_reverse_order() {
+        // deflate をかけてから gzip をかけたもの
+        let mut deflated = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        deflated.write_all(b"twice").unwrap();
+        let twice = compression::gzip(&deflated.finish().unwrap());
+        assert_eq!(
+            decode_content(&[Coding::Deflate, Coding::Gzip], &twice).unwrap(),
+            b"twice"
+        );
+        assert!(matches!(
+            decode_content(&[Coding::Gzip], b"not gzip"),
+            Err(HttpError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn limits_body_size() {
+        // 申告された長さが上限を超えていれば、読む前に打ち切る
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        assert!(matches!(
+            read(response.as_bytes()),
+            Err(HttpError::BodyTooLarge)
+        ));
+        // チャンクの合計が上限を超えた
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\n",
+            MAX_BODY_BYTES
+        );
+        assert!(matches!(
+            read(response.as_bytes()),
+            Err(HttpError::BodyTooLarge)
+        ));
+        // 接続が閉じるまで送り続けてくる
+        let head: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+        let mut endless = BufReader::new(head.chain(io::repeat(b'a')));
+        assert!(matches!(
+            read_response(&mut endless),
+            Err(HttpError::BodyTooLarge)
+        ));
+    }
+
+    #[test]
+    fn limits_decoded_size() {
+        // 上限を 1 バイト超えるゼロを圧縮した、小さな圧縮爆弾
+        let bomb = compression::gzip(&vec![0; MAX_BODY_BYTES + 1]);
+        assert!(bomb.len() < 64 * 1024);
+        assert!(matches!(
+            decode_content(&[Coding::Gzip], &bomb),
+            Err(HttpError::BodyTooLarge)
+        ));
+        // ちょうど上限の大きさなら受け付け、確保する領域も上限を超えない
+        let exact = compression::gzip(&vec![0; MAX_BODY_BYTES]);
+        let decoded = decode_content(&[Coding::Gzip], &exact).unwrap();
+        assert_eq!(decoded.len(), MAX_BODY_BYTES);
+        assert!(decoded.capacity() <= MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn skips_blank_lines_before_status_line() {
+        // 前のレスポンスの後ろに余分な改行が残っていた
+        assert_eq!(
+            body(b"\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            "ok"
+        );
     }
 
     #[test]

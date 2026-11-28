@@ -2,20 +2,19 @@
 //!
 //! 対応しているスキームは `http:` / `https:` / `file:` / `data:` と、
 //! その前に付ける `view-source:`。
-//! HTTP のメッセージの読み書きは `http` モジュール、暗号化は `tls` モジュール、
+//! HTTP の取得 (接続の使い回しとキャッシュを含む) は `client` モジュール、
 //! ローカルファイルは `file` モジュールに任せ、ここではどこから何を取ってくるかを受け持つ。
 
 use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
-use std::io;
-use std::net::TcpStream;
 use std::path::PathBuf;
 
+use crate::cache::CacheInfo;
+use crate::client::{Client, FetchError};
 use crate::file::{self, PathError, ReadError};
-use crate::http::{self, HttpError};
+use crate::http;
 use crate::percent;
-use crate::tls::{self, TlsError};
 
 /// たどるリダイレクトの回数の上限 (Chrome や Firefox と同じ)。
 const MAX_REDIRECTS: usize = 20;
@@ -85,15 +84,28 @@ impl Url {
         self.view_source
     }
 
-    /// ページの内容を取得する。
-    ///
-    /// data URL の内容は URL 自体が持っているので、コピーせずに借用して返す。
-    pub fn request(&self) -> Result<Cow<'_, str>, RequestError> {
+    /// ページを取得する。HTTP の取得には `client` の接続とキャッシュを使う。
+    pub fn request(&self, client: &mut Client) -> Result<Page<'_>, RequestError> {
         match &self.target {
-            Target::Http(url) => Ok(Cow::Owned(url.request()?)),
-            Target::File(path) => Ok(Cow::Owned(decode_text(file::read(path)?))),
-            Target::Data(content) => Ok(Cow::Borrowed(content)),
+            Target::Http(url) => url.request(client),
+            Target::File(path) => Ok(Page::new(Cow::Owned(decode_text(file::read(path)?)))),
+            Target::Data(content) => Ok(Page::new(Cow::Borrowed(content))),
         }
+    }
+}
+
+/// 取得したページ。
+#[derive(Debug)]
+pub struct Page<'a> {
+    /// ページの内容。data URL の内容は URL 自体が持っているので、コピーせずに借用する。
+    pub body: Cow<'a, str>,
+    /// キャッシュから取り出したなら、保存した時刻など (練習問題 1-8)。
+    pub cached: Option<CacheInfo>,
+}
+
+impl<'a> Page<'a> {
+    fn new(body: Cow<'a, str>) -> Self {
+        Self { body, cached: None }
     }
 }
 
@@ -161,7 +173,7 @@ pub struct HttpUrl {
 
 impl HttpUrl {
     /// `scheme://host[:port][/path][?query][#fragment]` 形式の文字列を解析する。
-    fn parse(url: &str) -> Result<Self, ParseError> {
+    pub fn parse(url: &str) -> Result<Self, ParseError> {
         let url = url.trim();
         check_characters(url)?;
 
@@ -195,10 +207,29 @@ impl HttpUrl {
 
         Ok(Self {
             scheme,
-            host: host.to_owned(),
+            // ホスト名は大文字・小文字を区別しないので、小文字にそろえる (WHATWG の URL Standard と同じ)。
+            // 同じ接続先やキャッシュの項目を、書き方の違いで見落とさないため
+            host: host.to_ascii_lowercase(),
             port,
             path: request_path(path),
         })
+    }
+
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// 先頭の `/` を含むパスとクエリ (例: `/search?q=rust`)。
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// `self` を基準に、リダイレクト先などの URL を解決する
@@ -234,16 +265,19 @@ impl HttpUrl {
         Err(ParseError::RelativeUrl(url.to_owned()))
     }
 
-    /// サーバーに GET リクエストを送り、レスポンスの本文を返す。
+    /// サーバーに GET リクエストを送り、ページを受け取る。
     /// リダイレクトのレスポンスなら、`Location` ヘッダの URL をたどる (練習問題 1-7)。
-    fn request(&self) -> Result<String, RequestError> {
+    fn request(&self, client: &mut Client) -> Result<Page<'static>, RequestError> {
         // 最初は `self` を借用し、リダイレクトしたときだけ新しい URL を持つ
         let mut url = Cow::Borrowed(self);
         let mut redirects = 0;
         loop {
-            let response = url.fetch()?;
-            let Some(location) = redirect_location(&response) else {
-                return Ok(decode_text(response.body));
+            let fetched = client.get(&url)?;
+            let Some(location) = redirect_location(&fetched.response) else {
+                return Ok(Page {
+                    body: Cow::Owned(decode_text(fetched.response.body)),
+                    cached: fetched.cached,
+                });
             };
             // 上限を超えたら、移動先の URL を解釈する前に打ち切る
             if redirects == MAX_REDIRECTS {
@@ -260,27 +294,26 @@ impl HttpUrl {
         }
     }
 
-    /// 1 回だけリクエストを送り、レスポンスを受け取る (リダイレクトはたどらない)。
-    ///
-    /// HTTP と HTTPS の違いは「どんなストリームの上で読み書きするか」だけ。
-    fn fetch(&self) -> Result<http::Response, RequestError> {
-        let stream =
-            TcpStream::connect((self.host.as_str(), self.port)).map_err(RequestError::Connect)?;
-        let host = self.host_header();
-        let response = match self.scheme {
-            Scheme::Http => http::get(stream, &host, &self.path)?,
-            Scheme::Https => http::get(tls::connect(&self.host, stream)?, &host, &self.path)?,
-        };
-        Ok(response)
-    }
-
     /// Host ヘッダの値。既定以外のポートはポート番号も含める (RFC 9110 7.2 節)。
-    fn host_header(&self) -> Cow<'_, str> {
+    pub fn host_header(&self) -> Cow<'_, str> {
         if self.port == self.scheme.default_port() {
             Cow::Borrowed(&self.host)
         } else {
             Cow::Owned(format!("{}:{}", self.host, self.port))
         }
+    }
+}
+
+/// URL の文字列に戻す (例: `https://example.org:8443/a?b=c`)。キャッシュのキーに使う。
+impl fmt::Display for HttpUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}://{}{}",
+            self.scheme.name(),
+            self.host_header(),
+            self.path
+        )
     }
 }
 
@@ -427,12 +460,8 @@ impl Error for ParseError {
 /// `String` で持つ。
 #[derive(Debug)]
 pub enum RequestError {
-    /// サーバーに接続できない (名前解決の失敗を含む)。
-    Connect(io::Error),
-    /// TLS の接続の失敗。
-    Tls(TlsError),
-    /// HTTP の送受信の失敗。
-    Http(HttpError),
+    /// HTTP のページの取得の失敗 (接続・TLS・送受信)。
+    Fetch(FetchError),
     /// リダイレクト先の URL を解釈できない。
     InvalidRedirect {
         location: String,
@@ -447,10 +476,8 @@ pub enum RequestError {
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Connect(_) => write!(f, "サーバーに接続できませんでした"),
-            Self::Tls(_) => write!(f, "TLS の接続に失敗しました"),
-            // HTTP とファイルの失敗はそれ自体が説明になっているので、そのまま見せる
-            Self::Http(err) => err.fmt(f),
+            // 取得とファイルの失敗はそれ自体が説明になっているので、そのまま見せる
+            Self::Fetch(err) => err.fmt(f),
             Self::File(err) => err.fmt(f),
             Self::InvalidRedirect { location, .. } => {
                 write!(f, "リダイレクト先の URL が不正です: {location}")
@@ -465,9 +492,7 @@ impl fmt::Display for RequestError {
 impl Error for RequestError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Connect(err) => Some(err),
-            Self::Tls(err) => Some(err),
-            Self::Http(err) => err.source(),
+            Self::Fetch(err) => err.source(),
             Self::File(err) => err.source(),
             Self::InvalidRedirect { source, .. } => Some(source),
             Self::TooManyRedirects => None,
@@ -475,15 +500,9 @@ impl Error for RequestError {
     }
 }
 
-impl From<TlsError> for RequestError {
-    fn from(err: TlsError) -> Self {
-        Self::Tls(err)
-    }
-}
-
-impl From<HttpError> for RequestError {
-    fn from(err: HttpError) -> Self {
-        Self::Http(err)
+impl From<FetchError> for RequestError {
+    fn from(err: FetchError) -> Self {
+        Self::Fetch(err)
     }
 }
 
@@ -496,9 +515,16 @@ impl From<ReadError> for RequestError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::HttpError;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::{env, fs, thread};
+
+    /// 新しい `Client` でページを取得し、本文を返す。
+    fn request(url: &Url) -> Result<String, RequestError> {
+        url.request(&mut Client::default())
+            .map(|page| page.body.into_owned())
+    }
 
     fn http(scheme: Scheme, host: &str, port: u16, path: &str) -> HttpUrl {
         HttpUrl {
@@ -719,7 +745,8 @@ mod tests {
     #[test]
     fn data_url_is_borrowed_without_copy() {
         let url = Url::parse("data:text/html,<p>hi</p>").unwrap();
-        assert!(matches!(url.request(), Ok(Cow::Borrowed("<p>hi</p>"))));
+        let page = url.request(&mut Client::default()).unwrap();
+        assert!(matches!(page.body, Cow::Borrowed("<p>hi</p>")));
     }
 
     #[test]
@@ -740,7 +767,7 @@ mod tests {
         // `C:\Users\...` を `file:///C:/Users/...` の形にする (Unix では `file:///tmp/...`)
         let path_part = path.to_str().unwrap().replace('\\', "/");
         let url = Url::parse(&format!("file:///{}", path_part.trim_start_matches('/'))).unwrap();
-        let body = url.request().map(Cow::into_owned);
+        let body = request(&url);
         fs::remove_file(&path).unwrap();
         assert_eq!(body.unwrap(), "<p>ファイル</p>");
     }
@@ -748,7 +775,7 @@ mod tests {
     #[test]
     fn default_page_exists() {
         let url = Url::default_page();
-        assert!(url.request().unwrap().contains("my-browser"));
+        assert!(request(&url).unwrap().contains("my-browser"));
     }
 
     #[test]
@@ -827,8 +854,30 @@ mod tests {
 
     #[test]
     fn shows_http_errors_as_is() {
-        let err = RequestError::from(HttpError::MalformedResponse("x".to_owned()));
+        let err = RequestError::from(FetchError::from(HttpError::MalformedResponse(
+            "x".to_owned(),
+        )));
         assert_eq!(err.to_string(), "不正なレスポンスです (x)");
+    }
+
+    #[test]
+    fn host_is_lowercased() {
+        assert_eq!(
+            Url::parse("https://Example.ORG/Path"),
+            Ok(url(Scheme::Https, "example.org", 443, "/Path"))
+        );
+    }
+
+    #[test]
+    fn formats_http_url() {
+        assert_eq!(
+            http(Scheme::Https, "example.org", 443, "/a?b=c").to_string(),
+            "https://example.org/a?b=c"
+        );
+        assert_eq!(
+            http(Scheme::Http, "example.org", 8080, "/").to_string(),
+            "http://example.org:8080/"
+        );
     }
 
     #[test]
@@ -869,15 +918,16 @@ mod tests {
         let (port, server) = serve(|_| vec!["HTTP/1.1 200 OK\r\n\r\nHello".to_owned()]);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/index.html")).unwrap();
 
-        assert_eq!(url.request().unwrap(), "Hello");
+        assert_eq!(request(&url).unwrap(), "Hello");
         // 既定以外のポートなので Host ヘッダにもポート番号が付く
         assert_eq!(
             server.join().unwrap(),
             [format!(
                 "GET /index.html HTTP/1.1\r\n\
                  Host: 127.0.0.1:{port}\r\n\
-                 Connection: close\r\n\
+                 Connection: keep-alive\r\n\
                  User-Agent: my-browser/{}\r\n\
+                 Accept-Encoding: gzip\r\n\
                  \r\n",
                 env!("CARGO_PKG_VERSION")
             )]
@@ -901,7 +951,7 @@ mod tests {
         });
         let url = Url::parse(&format!("http://127.0.0.1:{port}/first")).unwrap();
 
-        assert_eq!(url.request().unwrap(), "arrived");
+        assert_eq!(request(&url).unwrap(), "arrived");
         let paths: Vec<_> = server
             .join()
             .unwrap()
@@ -915,7 +965,7 @@ mod tests {
     fn shows_redirect_without_location_as_page() {
         let (port, _server) = serve(|_| vec!["HTTP/1.1 302 Found\r\n\r\nno location".to_owned()]);
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        assert_eq!(url.request().unwrap(), "no location");
+        assert_eq!(request(&url).unwrap(), "no location");
     }
 
     #[test]
@@ -930,7 +980,7 @@ mod tests {
         });
         let url = Url::parse(&format!("http://127.0.0.1:{port}/loop")).unwrap();
 
-        assert!(matches!(url.request(), Err(RequestError::TooManyRedirects)));
+        assert!(matches!(request(&url), Err(RequestError::TooManyRedirects)));
         // 最初の 1 回 + リダイレクト 20 回で打ち切っている
         assert_eq!(server.join().unwrap().len(), MAX_REDIRECTS + 1);
     }
@@ -942,7 +992,7 @@ mod tests {
         let url = Url::parse(&format!("http://127.0.0.1:{port}/a/")).unwrap();
 
         assert!(matches!(
-            url.request(),
+            request(&url),
             Err(RequestError::InvalidRedirect {
                 location,
                 source: ParseError::RelativeUrl(_),
@@ -958,7 +1008,7 @@ mod tests {
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
 
         assert!(matches!(
-            url.request(),
+            request(&url),
             Err(RequestError::InvalidRedirect {
                 source: ParseError::NotHttp(_),
                 ..

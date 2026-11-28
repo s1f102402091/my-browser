@@ -2,6 +2,10 @@
 //!
 //! 「Web Browser Engineering」の章を進めるごとに機能を追加していく。
 
+mod cache;
+mod client;
+mod compression;
+mod datetime;
 mod entity;
 mod file;
 mod http;
@@ -9,31 +13,47 @@ mod percent;
 mod tls;
 mod url;
 
+use std::borrow::Cow;
 use std::env;
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
+use cache::CacheInfo;
+use client::Client;
 use url::Url;
 
 fn main() -> ExitCode {
-    // `env::args()` は Unicode として不正な引数で panic するので、`args_os()` で受け取る
-    let url = match env::args_os().nth(1) {
-        // URL を指定しなければ既定のページを開く (練習問題 1-2)
-        None => Ok(Url::default_page()),
-        Some(arg) => match arg.to_str() {
-            Some(arg) => Url::parse(arg),
-            None => {
-                eprintln!("エラー: URL を文字列として解釈できません");
-                return ExitCode::FAILURE;
-            }
-        },
-    };
+    // `env::args()` は Unicode として不正な引数で panic するので、`args_os()` で受け取る。
+    // 引数の数で見出しを出すか決めるので、`Vec` に集める
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    // 接続とキャッシュは、続けて開くページの間で使い回す (練習問題 1-6・1-8)
+    let mut client = Client::default();
 
-    match url
-        .map_err(Box::<dyn Error>::from)
-        .and_then(|url| load(&url))
-    {
+    if args.is_empty() {
+        // URL を指定しなければ既定のページを開く (練習問題 1-2)
+        return exit_code(load(&Url::default_page(), &mut client));
+    }
+    let mut all_loaded = true;
+    for arg in &args {
+        // 複数のページを続けて開くときは、どの URL のページかを見出しで示す
+        if args.len() > 1 {
+            eprintln!("==> {} <==", for_terminal(&arg.to_string_lossy()));
+        }
+        // 1 つのページを開けなくても、残りのページは開く
+        all_loaded &= exit_code(open(arg, &mut client)) == ExitCode::SUCCESS;
+    }
+    if all_loaded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// 読み込みの結果を終了コードにする。失敗していればエラーを表示する。
+fn exit_code(result: Result<(), Box<dyn Error>>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             report(err.as_ref());
@@ -42,15 +62,34 @@ fn main() -> ExitCode {
     }
 }
 
+/// コマンドラインの引数で指定された URL のページを開く。
+fn open(arg: &OsStr, client: &mut Client) -> Result<(), Box<dyn Error>> {
+    let arg = arg.to_str().ok_or("URL を文字列として解釈できません")?;
+    load(&Url::parse(arg)?, client)
+}
+
 /// ページを取得して表示する。
-fn load(url: &Url) -> Result<(), Box<dyn Error>> {
-    let body = url.request()?;
-    match print_page(&body, url.is_view_source()) {
+fn load(url: &Url, client: &mut Client) -> Result<(), Box<dyn Error>> {
+    let page = url.request(client)?;
+    if let Some(info) = &page.cached {
+        eprintln!("{}", cache_note(info));
+    }
+    match print_page(&page.body, url.is_view_source()) {
         // 出力先のパイプが先に閉じられた (`| Select-Object -First 1` など) だけなら、
         // ページの読み込み自体は成功しているので正常終了とする
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => Ok(result?),
     }
+}
+
+/// キャッシュから表示したことを知らせる文。
+/// 例: `キャッシュから表示しました (2026-11-29 03:30:00 UTC、4 分 30 秒前に保存)`
+fn cache_note(info: &CacheInfo) -> String {
+    format!(
+        "キャッシュから表示しました ({}、{}前に保存)",
+        datetime::format_utc(info.stored_at),
+        datetime::format_duration(info.age)
+    )
 }
 
 /// ページを標準出力に表示する。
@@ -150,11 +189,27 @@ fn write_to_terminal(text: &str, out: &mut impl Write) -> io::Result<()> {
 
 /// エラーを原因までさかのぼって標準エラー出力に書き出す。
 fn report(err: &dyn Error) {
-    eprintln!("エラー: {err}");
+    eprintln!("エラー: {}", for_terminal(&err.to_string()));
     let mut source = err.source();
     while let Some(cause) = source {
-        eprintln!("  原因: {cause}");
+        eprintln!("  原因: {}", for_terminal(&cause.to_string()));
         source = cause.source();
+    }
+}
+
+/// 標準エラー出力に 1 行で出す文から、制御文字 (改行やタブも含む) を U+FFFD に置き換える。
+///
+/// エラーの文には、サーバーが送ってきた値 (`Location` ヘッダやステータス行など) が
+/// そのまま入ることがあるため。ESC などが端末に届くと、端末を操作できてしまう。
+fn for_terminal(text: &str) -> Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        Cow::Owned(
+            text.chars()
+                .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -219,6 +274,27 @@ mod tests {
     fn view_source_shows_html_as_is() {
         let html = "<p>A &amp; B</p>\r\n\t";
         assert_eq!(rendered(html, true), html);
+    }
+
+    #[test]
+    fn error_text_cannot_control_terminal() {
+        assert_eq!(
+            for_terminal("Location: \x1b]0;title\x07\r\n"),
+            "Location: \u{FFFD}]0;title\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+        assert!(matches!(for_terminal("ふつうの文"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn notes_when_page_comes_from_cache() {
+        let info = CacheInfo {
+            stored_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_515_000),
+            age: std::time::Duration::from_secs(270),
+        };
+        assert_eq!(
+            cache_note(&info),
+            "キャッシュから表示しました (2026-12-29 03:30:00 UTC、4 分 30 秒前に保存)"
+        );
     }
 
     #[test]

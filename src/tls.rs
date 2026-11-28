@@ -14,14 +14,16 @@ use native_tls::{HandshakeError, TlsConnector};
 /// TCP 接続を TLS で包む。証明書は OS の証明書ストアで検証する。
 ///
 /// `host` は証明書の検証と SNI に使うホスト名 (ポート番号を含めない)。
-pub fn connect(host: &str, stream: TcpStream) -> Result<impl Read + Write, TlsError> {
+/// 戻り値は `host` を借用しない (`use<>`) ので、接続を使い回すために取っておける。
+pub fn connect(host: &str, stream: TcpStream) -> Result<impl Read + Write + use<>, TlsError> {
     let connector = TlsConnector::new().map_err(TlsError::new)?;
     connector.connect(host, stream).map_err(|err| match err {
         HandshakeError::Failure(err) => TlsError::new(err),
-        // ブロッキングソケットでは通常起こらないが、起きてもページの読み込み失敗として扱う
+        // ソケットの読み込みのタイムアウト (Unix では `WouldBlock` として返る) で、
+        // ハンドシェイクが時間内に終わらなかった
         HandshakeError::WouldBlock(_) => TlsError::new(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "TLS ハンドシェイクが中断された",
+            io::ErrorKind::TimedOut,
+            "TLS のハンドシェイクが時間内に終わらなかった",
         )),
     })
 }

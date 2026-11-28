@@ -7,6 +7,9 @@ description = "「Web Browser Engineering」を参考に Rust で作る、省メ
 publish = false
 
 [dependencies]
+# gzip / deflate の展開 (練習問題 1-9)。Rust 製の実装 (miniz_oxide) を使う。
+# 使うのは src/compression.rs だけ
+flate2 = "1.1"
 native-tls = "0.2"
 
 [lints.rust]
