@@ -6,13 +6,18 @@
 .DESCRIPTION
     主な指標は「ピーク時のプライベートメモリ」(このプロセスだけが確保したメモリ)。
     ワーキングセットは OS の DLL など他のプロセスと共有するページも含むので参考値として扱う。
-    通常は `mise run mem -- <URL>` から呼び出す (先にリリースビルドが走る)。
+    通常は `mise run mem -- <URL>...` から呼び出す (先にリリースビルドが走る)。
+    URL を複数渡すと、1 回の起動で順に開く (2 回目以降はキャッシュや接続の使い回しが効く)。
 
 .EXAMPLE
     mise run mem -- https://example.org/
+
+.EXAMPLE
+    mise run mem -- https://example.org/ https://example.org/
 #>
+[CmdletBinding(PositionalBinding = $false)]
 param(
-    [Parameter(Mandatory)][string]$Url,
+    [Parameter(Mandatory, ValueFromRemainingArguments)][string[]]$Url,
     [int]$Runs = 3
 )
 
@@ -39,7 +44,9 @@ $exe = Join-Path $PSScriptRoot '..\target\release\my-browser.exe' | Resolve-Path
 
 function Measure-Once {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
-    $psi.ArgumentList.Add($Url)
+    foreach ($u in $Url) {
+        $psi.ArgumentList.Add($u)
+    }
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
@@ -67,4 +74,4 @@ function Measure-Once {
 $results = 1..$Runs | ForEach-Object { Measure-Once }
 $results | Format-Table -AutoSize
 $min = $results | Measure-Object -Property PeakPrivateKB -Minimum
-"{0}: ピーク時のプライベートメモリ {1:N0} KB (最小値 / {2} 回)" -f $Url, $min.Minimum, $Runs
+"{0}: ピーク時のプライベートメモリ {1:N0} KB (最小値 / {2} 回)" -f ($Url -join ' '), $min.Minimum, $Runs

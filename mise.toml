@@ -42,7 +42,12 @@ run = "cargo run --release --"
 
 [tasks.mem]
 description = "URL を開いたときのピークメモリを測る (例: mise run mem -- https://example.org/)"
+# Linux では GNU time の最大常駐メモリ、Windows ではピーク時のプライベートメモリを測る
 run = [
+  "cargo build --release --locked",
+  "bash scripts/measure-memory.sh",
+]
+run_windows = [
   "cargo build --release --locked",
   "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/measure-memory.ps1",
 ]
