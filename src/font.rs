@@ -122,12 +122,13 @@ impl Error for FontError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ab_glyph::Font as _;
 
     // フォントの有無は環境によるので、フォントが必ずある Windows でだけ確かめる
     #[cfg(windows)]
     #[test]
     fn loads_a_system_font() {
+        use ab_glyph::Font as _;
+
         let font = Font::load().unwrap();
         assert_ne!(font.face().glyph_id('A').0, 0);
     }
