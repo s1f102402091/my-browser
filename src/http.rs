@@ -7,7 +7,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-use crate::compression::{Coding, Decoder};
+use crate::compression::{self, Coding, Corruption, DecodeError};
 
 /// User-Agent ヘッダの値 (例: `my-browser/0.1.0`)。バージョンは Cargo.toml から埋め込む。
 ///
@@ -304,7 +304,7 @@ fn read_body(
         }
         // 申告された長さで先に領域を確保しない。巨大な値を申告されても、
         // 実際に届いた分だけ伸ばしていけばメモリを使い切らない
-        read_limited(&mut reader.by_ref().take(length), &mut body, HttpError::Io)?;
+        read_limited(&mut reader.by_ref().take(length), &mut body)?;
         if (body.len() as u64) < length {
             return Err(HttpError::MalformedResponse(
                 "本文の途中で接続が切れた".to_owned(),
@@ -319,27 +319,23 @@ fn read_body(
 
 /// 接続が閉じるまでを本文として `body` に読む。
 fn read_to_close(reader: &mut impl BufRead, body: &mut Vec<u8>) -> Result<(), HttpError> {
-    read_limited(reader, body, HttpError::Io)
+    read_limited(reader, body)
 }
 
 /// `reader` を最後まで読み、`out` に書き足す。`out` が本文の上限を超えそうになったら、
-/// その時点で打ち切ってエラーにする。読むときの失敗は `io_error` で `HttpError` にする。
+/// その時点で打ち切ってエラーにする。
 ///
 /// `read_to_end` は、領域がいっぱいになると (続きがあるか分からなくても) 容量を倍に伸ばすので、
 /// 上限ちょうどの大きさを読むだけで上限の 2 倍を確保することがある。ここでは、容量も上限を
 /// 超えないように伸ばす。
-fn read_limited(
-    reader: &mut impl Read,
-    out: &mut Vec<u8>,
-    io_error: fn(io::Error) -> HttpError,
-) -> Result<(), HttpError> {
+fn read_limited(reader: &mut impl Read, out: &mut Vec<u8>) -> Result<(), HttpError> {
     let mut chunk = [0; 8 * 1024];
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) => return Ok(()),
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(io_error(err)),
+            Err(err) => return Err(HttpError::Io(err)),
         };
         // 呼び出し元は上限以下の `out` を渡すので、引き算で桁あふれしない
         if read > MAX_BODY_BYTES - out.len() {
@@ -437,13 +433,10 @@ pub fn decode_content(codings: &[Coding], body: &[u8]) -> Result<Vec<u8>, HttpEr
 /// 大きさを数えながら展開するので、小さなデータが巨大に膨らむ「圧縮爆弾」を受け取っても、
 /// 上限を超えた時点で止まる。
 fn decode(coding: Coding, data: &[u8]) -> Result<Vec<u8>, HttpError> {
-    let mut decoded = Vec::new();
-    read_limited(
-        &mut Decoder::new(coding, data),
-        &mut decoded,
-        HttpError::Decode,
-    )?;
-    Ok(decoded)
+    compression::decode(coding, data, MAX_BODY_BYTES).map_err(|err| match err {
+        DecodeError::TooLarge => HttpError::BodyTooLarge,
+        DecodeError::Corrupt(corruption) => HttpError::Decode(corruption),
+    })
 }
 
 /// Content-Length の値を解析する。
@@ -495,7 +488,7 @@ fn read_chunked(reader: &mut impl BufRead, body: &mut Vec<u8>) -> Result<(), Htt
         }
         // Content-Length と同じく、申告されたサイズで先に領域を確保しない
         let before = body.len();
-        read_limited(&mut reader.by_ref().take(size), body, HttpError::Io)?;
+        read_limited(&mut reader.by_ref().take(size), body)?;
         if ((body.len() - before) as u64) < size {
             return Err(HttpError::MalformedResponse(
                 "チャンクの途中で接続が切れた".to_owned(),
@@ -583,7 +576,7 @@ pub enum HttpError {
     /// 本文 (圧縮を展開した後を含む) が上限より大きい。
     BodyTooLarge,
     /// 圧縮された本文が壊れていて、展開できない。
-    Decode(io::Error),
+    Decode(Corruption),
 }
 
 impl fmt::Display for HttpError {
@@ -610,7 +603,8 @@ impl fmt::Display for HttpError {
 impl Error for HttpError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::NoResponse(err) | Self::Io(err) | Self::Decode(err) => Some(err),
+            Self::NoResponse(err) | Self::Io(err) => Some(err),
+            Self::Decode(corruption) => Some(corruption),
             Self::MalformedResponse(_) | Self::UnsupportedEncoding { .. } | Self::BodyTooLarge => {
                 None
             }
@@ -977,9 +971,8 @@ mod tests {
     #[test]
     fn decodes_content_in_reverse_order() {
         // deflate をかけてから gzip をかけたもの
-        let mut deflated = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        deflated.write_all(b"twice").unwrap();
-        let twice = compression::gzip(&deflated.finish().unwrap());
+        let deflated = miniz_oxide::deflate::compress_to_vec_zlib(b"twice", 1);
+        let twice = compression::gzip(&deflated);
         assert_eq!(
             decode_content(&[Coding::Deflate, Coding::Gzip], &twice).unwrap(),
             b"twice"
