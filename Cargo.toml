@@ -7,6 +7,17 @@ description = "「Web Browser Engineering」を参考に Rust で作る、省メ
 publish = false
 
 [dependencies]
+# 文字の輪郭の読み取りと塗り (第2章)。中身は ttf-parser (unsafe を禁止) と ab_glyph_rasterizer。
+# 使うのは src/font.rs と src/canvas.rs だけ
+ab_glyph = "0.2"
+# OS のフォントの一覧から、名前で日本語のフォントを探す (第2章)。使うのは src/font.rs だけ
+fontdb = "0.24"
+# フォントのファイルを、読み込まずにメモリに割り当てる (第2章)。使うのは src/font.rs だけ
+memmap2 = "0.9"
+# ウィンドウとイベント (第2章。本の tkinter に相当)。使うのは src/browser.rs だけ
+winit = "0.30"
+# ウィンドウに画素を書き込む (第2章。本の tkinter の Canvas に相当)。使うのは src/browser.rs だけ
+softbuffer = "0.4"
 # deflate の展開 (練習問題 1-9)。gzip のヘッダと末尾は src/compression.rs で読む。
 # 使うのは src/compression.rs だけ。展開先の領域を 32 KiB の辞書の代わりに使える
 # 一括展開の API を使うため、flate2 を通さずに直接使う。
