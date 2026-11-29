@@ -23,12 +23,21 @@ mise run check    # 整形・lint・テストがすべて通ることを確認
 
 | コマンド | 内容 |
 | --- | --- |
-| `mise run run -- <URL>...` | ブラウザを起動する |
+| `mise run run -- <URL>` | ブラウザのウィンドウでページを開く |
+| `mise run run -- --text <URL>...` | ページを端末に表示する (第1章の表示) |
 | `mise run fmt` | コードを整形する |
 | `mise run lint` | 整形チェック・clippy・スペルチェック |
 | `mise run test` | テストを実行する |
 | `mise run check` | lint とテストをまとめて実行する |
-| `mise run mem -- <URL>...` | URL を開いたときのピークメモリを測る (Windows はピーク時のプライベートメモリ、Linux は GNU time の最大常駐メモリ) |
+| `mise run mem -- [--text] <URL>...` | URL を開いたときのピークメモリを測る (Windows はピーク時のプライベートメモリ、Linux は GNU time の最大常駐メモリ)。ウィンドウは描いてから 1 秒後に自動で閉じる |
+
+## ウィンドウでの表示 (第2章)
+
+ページの文字を、本の第2章と同じく 1 文字ずつ同じ間隔で並べて描きます。↓キーで下にスクロールします。
+
+- 日本語は、OS のフォントから Yu Gothic・Meiryo・Noto Sans CJK JP の順に探して描きます。どれもなければ、OS の標準のゴシック体 (sans-serif) を使います。
+- ウィンドウで開ける URL は 1 つだけです。複数のページを続けて開くときは、`--text` を付けて端末に表示してください。
+- 環境変数 `MY_BROWSER_CLOSE_AFTER_MS` にミリ秒を指定すると、最初に描いてからその時間が過ぎたところでウィンドウを閉じます (メモリの計測用)。
 
 ## 開ける URL
 
@@ -38,16 +47,17 @@ mise run run -- https://example.org/                # Web ページ (http / http
 mise run run -- file:///C:/Users/me/page.html       # ローカルファイル
 mise run run -- "data:text/html,Hello%20world!"     # URL に埋め込んだ内容
 mise run run -- view-source:https://example.org/   # HTML のソースをそのまま表示
+mise run run -- --text https://example.org/        # ウィンドウを開かずに端末に表示
 ```
 
 - mise は Windows で、空白を含む引数をうまく渡せません。URL の中の空白は `%20` と書いてください (`target\release\my-browser.exe` を直接起動するときは、空白のままでかまいません)。
 - data URL の中の `#` はフラグメントの始まりとみなされるので、`&#169;` のような数値の文字参照は `&%23169;` と書いてください (一般的なブラウザと同じ)。
 - 安全のため、ローカルファイルはコマンドラインで直接指定したときだけ開けます。リダイレクトでは開けません。ネットワーク上の共有フォルダ (`file://server/share/...`) も開けません。
 
-URL を複数指定すると、1 回の起動で順に開きます。同じサーバーへの接続は使い回し、キャッシュできるページは 2 回目からキャッシュから表示します。
+`--text` を付けて URL を複数指定すると、1 回の起動で順に端末に表示します。同じサーバーへの接続は使い回し、キャッシュできるページは 2 回目からキャッシュから表示します。
 
 ```powershell
-mise run run -- https://example.org/ https://example.org/
+mise run run -- --text https://example.org/ https://example.org/
 # ==> https://example.org/ <==
 # (ページの内容)
 # ==> https://example.org/ <==
@@ -74,7 +84,7 @@ mise run run -- https://example.org/ https://example.org/
 ### Part 1: Loading Pages
 
 - [x] 1. Downloading Web Pages ([練習問題 #1](https://github.com/s1f102402091/my-browser/issues/1))
-- [ ] 2. Drawing to the Screen
+- [x] 2. Drawing to the Screen
 - [ ] 3. Formatting Text
 
 ### Part 2: Viewing Documents
