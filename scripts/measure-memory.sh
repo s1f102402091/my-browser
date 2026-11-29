@@ -4,16 +4,19 @@
 # GNU time が報告する最大常駐メモリは、共有ライブラリ (libc や OpenSSL など) の分も含む。
 # Windows 版 (measure-memory.ps1) の「ピーク時のプライベートメモリ」とは比べられないので、
 # Linux の中での変更前後の比較に使う参考値とする。
-# 通常は `mise run mem -- <URL>...` から呼び出す (先にリリースビルドが走る)。
+# 通常は `mise run mem -- <URL>` から呼び出す (先にリリースビルドが走る)。
+# ウィンドウは、最初に描いてから 1 秒後に自動で閉じる (環境変数 MY_BROWSER_CLOSE_AFTER_MS)。
+# 先頭に --text を付けると、第1章と同じく端末に表示したときを測る。
 #
 # 例: mise run mem -- https://example.org/
-#     RUNS=5 bash scripts/measure-memory.sh https://example.org/ https://example.org/
+#     RUNS=5 bash scripts/measure-memory.sh --text https://example.org/ https://example.org/
 set -euo pipefail
 
 if [ "$#" -eq 0 ]; then
-  echo "使い方: $0 <URL>..." >&2
+  echo "使い方: $0 [--text] <URL>..." >&2
   exit 2
 fi
+export MY_BROWSER_CLOSE_AFTER_MS=1000
 # macOS などの BSD 版の time は `-f` を持たないので、`--version` が通るか (GNU 版か) で確かめる
 if ! /usr/bin/time --version > /dev/null 2>&1; then
   echo "GNU time (/usr/bin/time) が必要です (Debian や Ubuntu なら sudo apt install time)" >&2

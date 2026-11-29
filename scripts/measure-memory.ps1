@@ -6,14 +6,16 @@
 .DESCRIPTION
     主な指標は「ピーク時のプライベートメモリ」(このプロセスだけが確保したメモリ)。
     ワーキングセットは OS の DLL など他のプロセスと共有するページも含むので参考値として扱う。
-    通常は `mise run mem -- <URL>...` から呼び出す (先にリリースビルドが走る)。
-    URL を複数渡すと、1 回の起動で順に開く (2 回目以降はキャッシュや接続の使い回しが効く)。
+    通常は `mise run mem -- <URL>` から呼び出す (先にリリースビルドが走る)。
+    ウィンドウは、最初に描いてから 1 秒後に自動で閉じる (環境変数 MY_BROWSER_CLOSE_AFTER_MS)。
+    先頭に --text を付けると、第1章と同じく端末に表示したときを測る。URL を複数渡すと、
+    1 回の起動で順に開く (2 回目以降はキャッシュや接続の使い回しが効く)。
 
 .EXAMPLE
     mise run mem -- https://example.org/
 
 .EXAMPLE
-    mise run mem -- https://example.org/ https://example.org/
+    mise run mem -- --text https://example.org/ https://example.org/
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -47,6 +49,7 @@ function Measure-Once {
     foreach ($u in $Url) {
         $psi.ArgumentList.Add($u)
     }
+    $psi.Environment['MY_BROWSER_CLOSE_AFTER_MS'] = '1000'
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
