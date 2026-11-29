@@ -14,10 +14,14 @@ ab_glyph = "0.2"
 fontdb = "0.24"
 # フォントのファイルを、読み込まずにメモリに割り当てる (第2章)。使うのは src/font.rs だけ
 memmap2 = "0.9"
-# ウィンドウとイベント (第2章。本の tkinter に相当)。使うのは src/browser.rs だけ
-winit = "0.30"
-# ウィンドウに画素を書き込む (第2章。本の tkinter の Canvas に相当)。使うのは src/browser.rs だけ
-softbuffer = "0.4"
+# ウィンドウとイベント (第2章。本の tkinter に相当)。使うのは src/browser.rs だけ。
+# Linux では X11 だけを使い、Wayland の機能は入れない。WSL の Wayland サーバー (WSLg の
+# Weston 9.0.0) がフォーカスの切り替えなどで落ちるため。Wayland のデスクトップでも
+# XWayland を通して動く。Windows には関係しない機能なので、Windows のビルドは変わらない
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
+# ウィンドウに画素を書き込む (第2章。本の tkinter の Canvas に相当)。使うのは src/browser.rs だけ。
+# winit と同じく、Linux では X11 だけを使う (libxcb は実行時に読み込む)
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen"] }
 # deflate の展開 (練習問題 1-9)。gzip のヘッダと末尾は src/compression.rs で読む。
 # 使うのは src/compression.rs だけ。展開先の領域を 32 KiB の辞書の代わりに使える
 # 一括展開の API を使うため、flate2 を通さずに直接使う。

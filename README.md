@@ -37,6 +37,7 @@ mise run check    # 整形・lint・テストがすべて通ることを確認
 
 - 日本語は、OS のフォントから Yu Gothic・Meiryo・Noto Sans CJK JP の順に探して描きます。どれもなければ、OS の標準のゴシック体 (sans-serif) を使います。
 - ウィンドウで開ける URL は 1 つだけです。複数のページを続けて開くときは、`--text` を付けて端末に表示してください。
+- Linux (WSL を含む) では、X11 でウィンドウを開きます。Wayland のデスクトップでは XWayland を通して動きます。WSL の Wayland サーバー (WSLg の Weston 9.0.0) が、フォーカスを切り替えたときなどに落ちてしまうためです。
 - 環境変数 `MY_BROWSER_CLOSE_AFTER_MS` にミリ秒を指定すると、最初に描いてからその時間が過ぎたところでウィンドウを閉じます (メモリの計測用)。
 
 ## 開ける URL
