@@ -1,6 +1,7 @@
 //! ウィンドウの画素に直接描く、小さなキャンバス (本の tkinter の `Canvas` に相当)。
 //!
-//! 第2章で描くのは文字だけなので、画面を塗りつぶすことと、文字を 1 つ描くことだけを用意する。
+//! 第2章で描くのは文字とスクロールバーなので、画面を塗りつぶすこと、文字を 1 つ描くこと、
+//! 長方形を塗ることだけを用意する。
 //! 画素の領域はウィンドウ (softbuffer) のものを借りて直接書き込み、別の領域は持たない。
 //! 座標と大きさは、画面の拡大率を掛けた後の、実際の画素で表す。
 
@@ -9,6 +10,8 @@ use ab_glyph::{Font as _, FontRef, PxScale, ScaleFont, point};
 /// 色 (`0x00RRGGBB`。softbuffer の画素と同じ並び)。
 pub const WHITE: u32 = 0x00FF_FFFF;
 pub const BLACK: u32 = 0x0000_0000;
+/// tkinter の `"blue"` と同じ色。
+pub const BLUE: u32 = 0x0000_00FF;
 
 /// 画素の領域に描くキャンバス。
 pub struct Canvas<'a> {
@@ -66,6 +69,22 @@ impl<'a> Canvas<'a> {
         });
     }
 
+    /// 左上が `(left, top)`、右下が `(right, bottom)` の長方形を `color` で塗る
+    /// (tkinter の `create_rectangle` で、塗りだけにしたもの)。
+    ///
+    /// 端は最も近い画素の境目に丸める。領域からはみ出した部分は描かない。
+    pub fn fill_rect(&mut self, left: f32, top: f32, right: f32, bottom: f32, color: u32) {
+        let (x0, x1) = (to_pixel(left, self.width), to_pixel(right, self.width));
+        let (y0, y1) = (to_pixel(top, self.height), to_pixel(bottom, self.height));
+        if x0 >= x1 {
+            return;
+        }
+        for y in y0..y1 {
+            let row = y * self.width;
+            self.pixels[row + x0..row + x1].fill(color);
+        }
+    }
+
     /// `(x, y)` の画素に、`color` を `coverage` (0.0〜1.0) の割合で重ねる。領域の外は無視する。
     fn blend(&mut self, x: i32, y: i32, color: u32, coverage: f32) {
         let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) else {
@@ -77,6 +96,12 @@ impl<'a> Canvas<'a> {
         let pixel = &mut self.pixels[y * self.width + x];
         *pixel = mix(*pixel, color, coverage);
     }
+}
+
+/// 座標 `value` を最も近い画素の境目に丸め、0 から `limit` の範囲に収める。
+fn to_pixel(value: f32, limit: usize) -> usize {
+    // `as` は範囲の外を端の値に、NaN を 0 にする
+    (value.round() as usize).min(limit)
 }
 
 /// 背景 `background` に `color` を `coverage` の割合で混ぜた色。
@@ -116,5 +141,23 @@ mod tests {
         canvas.blend(-1, 0, BLACK, 1.0);
         canvas.blend(0, 2, BLACK, 1.0);
         assert_eq!(pixels, [WHITE, WHITE, WHITE, WHITE, WHITE, BLACK]);
+    }
+
+    #[test]
+    fn fills_rectangles_within_bounds() {
+        const W: u32 = WHITE;
+        let mut pixels = vec![W; 12];
+        let mut canvas = Canvas::new(&mut pixels, 4, 3);
+        // 端は最も近い画素の境目に丸める (1.4 → 1、2.6 → 3)
+        canvas.fill_rect(1.4, 0.0, 2.6, 2.0, BLUE);
+        assert_eq!(pixels, [W, BLUE, BLUE, W, W, BLUE, BLUE, W, W, W, W, W]);
+
+        // はみ出した部分は描かない
+        let mut pixels = vec![W; 12];
+        let mut canvas = Canvas::new(&mut pixels, 4, 3);
+        canvas.fill_rect(3.0, -5.0, 10.0, 1.0, BLUE);
+        canvas.fill_rect(-3.0, 2.0, -1.0, 3.0, BLUE);
+        canvas.fill_rect(2.0, 2.0, 1.0, 3.0, BLUE);
+        assert_eq!(pixels, [W, W, W, BLUE, W, W, W, W, W, W, W, W]);
     }
 }

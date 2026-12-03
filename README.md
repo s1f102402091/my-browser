@@ -33,7 +33,17 @@ mise run check    # 整形・lint・テストがすべて通ることを確認
 
 ## ウィンドウでの表示 (第2章)
 
-ページの文字を、本の第2章と同じく 1 文字ずつ同じ間隔で並べて描きます。↓キーで下にスクロールします。
+ページの文字を、本の第2章と同じく 1 文字ずつ同じ間隔で並べて描きます。
+
+| 操作 | スクロールする量 |
+| --- | --- |
+| ↓ / ↑ キー | 100 ピクセル |
+| マウスホイール・タッチパッド | 1 目盛りで 100 ピクセル |
+| PageDown / PageUp キー | 1 画面 (前の画面の最後の行が残るよう、1 行少なく) |
+| Home / End キー | ページの上端 / 下端まで |
+
+- ページの上端より上、最後の行より下にはスクロールしません。右端の青いスクロールバーが、ページのどこを見ているかを表します (ページが画面に収まるときは出ません)。
+- ウィンドウの大きさを変えると、その幅に合わせて折り返し直します。画面のいちばん上に見えていた文字は、折り返し直したあとも同じ高さに見えます。
 
 - 日本語は、OS のフォントから Yu Gothic・Meiryo・Noto Sans CJK JP の順に探して描きます。どれもなければ、OS の標準のゴシック体 (sans-serif) を使います。
 - ウィンドウで開ける URL は 1 つだけです。複数のページを続けて開くときは、`--text` を付けて端末に表示してください。
@@ -85,7 +95,7 @@ mise run run -- --text https://example.org/ https://example.org/
 ### Part 1: Loading Pages
 
 - [x] 1. Downloading Web Pages ([練習問題 #1](https://github.com/s1f102402091/my-browser/issues/1))
-- [x] 2. Drawing to the Screen
+- [x] 2. Drawing to the Screen ([練習問題 #16](https://github.com/s1f102402091/my-browser/issues/16))
 - [ ] 3. Formatting Text
 
 ### Part 2: Viewing Documents
