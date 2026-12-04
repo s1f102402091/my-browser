@@ -122,6 +122,8 @@ impl Cursor {
             '\n' => self.end_line(),
             // CR は幅を取らない (CRLF の改行を、LF と同じに見せる)
             '\r' => {}
+            // 異体字セレクタやゼロ幅接合子なども、幅を取らない (練習問題 2-5)
+            c if is_zero_width(c) => {}
             _ => {
                 if !c.is_whitespace() {
                     self.line_has_text = true;
@@ -160,6 +162,25 @@ impl Cursor {
         self.line_has_text = false;
         self.row_has_text = false;
     }
+}
+
+/// 前の文字を絵文字として表示する印 (異体字セレクタ 16、U+FE0F)。例: ☀️ は ☀ と U+FE0F。
+pub const EMOJI_PRESENTATION: char = '\u{FE0F}';
+
+/// 幅を取らず、描かない文字か (練習問題 2-5)。
+///
+/// 異体字セレクタ (U+FE00〜U+FE0F・U+E0100〜U+E01EF)、ゼロ幅の空白や接合子 (U+200B〜U+200F)、
+/// 見えない演算子など (U+2060〜U+2064)、バイト順マーク (U+FEFF)。どれも前後の文字の見た目を
+/// 変えるための文字で、それだけを描くと「該当する文字なし」の四角になる。
+pub fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// ページ全体の高さ。最後の行の下にも、最初の行の上と同じ `VSTEP` の余白を空ける。
@@ -284,6 +305,25 @@ mod tests {
         assert_eq!(b.y, VSTEP * 2.0 + PARAGRAPH_GAP);
         // 行頭の長い空白は、右端まで来たら左端に戻る (20 個なら 14 個目で戻り、b は 7 文字目)
         assert_eq!(b.x, HSTEP * 7.0);
+    }
+
+    #[test]
+    fn zero_width_characters_take_no_space() {
+        // ☀️ (☀ + U+FE0F) の次の文字は、☀ だけのときと同じ位置
+        assert_eq!(
+            find(&ltr("☀\u{FE0F}a", WIDTH), 'a'),
+            find(&ltr("☀a", WIDTH), 'a')
+        );
+        // 👨‍👩 (👨 + ゼロ幅接合子 + 👩) は 2 文字分
+        assert_eq!(
+            find(&ltr("👨\u{200D}👩", WIDTH), '👩'),
+            item(HSTEP * 2.0, VSTEP, '👩')
+        );
+        // バイト順マークで始まるファイルでも、最初の文字は左端
+        assert_eq!(find(&ltr("\u{FEFF}a", WIDTH), 'a'), item(HSTEP, VSTEP, 'a'));
+        assert!(is_zero_width(EMOJI_PRESENTATION));
+        assert!(!is_zero_width(' '));
+        assert!(!is_zero_width('😀'));
     }
 
     #[test]

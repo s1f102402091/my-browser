@@ -1,11 +1,17 @@
 //! ウィンドウの画素に直接描く、小さなキャンバス (本の tkinter の `Canvas` に相当)。
 //!
-//! 第2章で描くのは文字とスクロールバーなので、画面を塗りつぶすこと、文字を 1 つ描くこと、
-//! 長方形を塗ることだけを用意する。
+//! 第2章で描くのは文字とスクロールバーなので、画面を塗りつぶすこと、字形を 1 つ描くこと
+//! (色付きの絵文字を含む)、長方形を塗ることだけを用意する。
 //! 画素の領域はウィンドウ (softbuffer) のものを借りて直接書き込み、別の領域は持たない。
 //! 座標と大きさは、画面の拡大率を掛けた後の、実際の画素で表す。
 
-use ab_glyph::{Font as _, FontRef, PxScale, ScaleFont, point};
+use ab_glyph::{Font as _, FontRef, Glyph, GlyphId, PxScale, ScaleFont, point};
+
+use crate::font::Face;
+
+/// 描く字形の大きさの上限 (文字の大きさの何倍まで)。ふつうの字形は 1〜2 倍に収まる。
+/// 横に長い記号 (U+FDFD など) も描けるよう、余裕を持たせる。
+const MAX_GLYPH_EXTENT: f32 = 8.0;
 
 /// 色 (`0x00RRGGBB`。softbuffer の画素と同じ並び)。
 pub const WHITE: u32 = 0x00FF_FFFF;
@@ -36,39 +42,61 @@ impl<'a> Canvas<'a> {
         self.pixels.fill(color);
     }
 
-    /// 文字 `c` を、`(x, y)` を中心にして描く (tkinter の `create_text` の既定の置き方)。
+    /// フォント `face` の字形 `id` を、`(x, y)` を中心にして描く (tkinter の `create_text` の
+    /// 既定の置き方)。
     ///
-    /// 中心は、文字の送り幅と、フォントの高さ (アセントからディセントまで) の真ん中。
-    pub fn draw_char(
+    /// 中心は、字形の送り幅と、フォントの高さ (アセントからディセントまで) の真ん中。
+    /// 色付きの字形 (絵文字。練習問題 2-5) は、層ごとに色を付けて下から重ねる。
+    pub fn draw_glyph(
         &mut self,
-        font: &FontRef<'_>,
-        c: char,
+        face: &Face<'_>,
+        id: GlyphId,
         x: f32,
         y: f32,
         size: f32,
         color: u32,
     ) {
-        // 改行などの制御文字は描かない (フォントの「該当する文字なし」の四角が描かれるため)
-        if c.is_control() {
-            return;
-        }
-        let scaled = font.as_scaled(PxScale::from(size));
-        let id = scaled.glyph_id(c);
+        let scaled = face.font.as_scaled(PxScale::from(size));
         let left = x - scaled.h_advance(id) / 2.0;
         // ディセントは負の値なので、高さ (height) はアセントとディセントの差になる
         let baseline = y - scaled.height() / 2.0 + scaled.ascent();
         let glyph = id.with_scale_and_position(size, point(left, baseline));
+        let Some(layers) = face.color_layers(id) else {
+            self.draw_outline(&face.font, glyph, color, 1.0);
+            return;
+        };
+        for layer in layers {
+            // 層の色の不透明度は、塗る割合に掛ける。色のない層は文字の色で塗る
+            let (rgb, opacity) = layer.color.map_or((color, 1.0), |argb| {
+                (argb & 0x00FF_FFFF, f32::from((argb >> 24) as u8) / 255.0)
+            });
+            let layer_glyph = Glyph {
+                id: layer.glyph,
+                ..glyph.clone()
+            };
+            self.draw_outline(&face.font, layer_glyph, rgb, opacity);
+        }
+    }
+
+    /// 字形の輪郭を、`color` で `opacity` (0.0〜1.0) の濃さに塗る。
+    fn draw_outline(&mut self, font: &FontRef<'_>, glyph: Glyph, color: u32, opacity: f32) {
+        let size = glyph.scale.y;
         // 空白のように輪郭のない文字は、描くものがない
         let Some(outline) = font.outline_glyph(glyph) else {
             return;
         };
         let bounds = outline.px_bounds();
+        // 塗るときは字形を囲む長方形の大きさの領域を確保するので、壊れた (または細工された)
+        // フォントの巨大な字形で大量のメモリを使わないよう、大きすぎる字形は描かない
+        let limit = size * MAX_GLYPH_EXTENT;
+        if bounds.width() > limit || bounds.height() > limit {
+            return;
+        }
         let (left, top) = (bounds.min.x as i32, bounds.min.y as i32);
         outline.draw(|gx, gy, coverage| {
-            self.blend(left + gx as i32, top + gy as i32, color, coverage);
+            self.blend(left + gx as i32, top + gy as i32, color, coverage * opacity);
         });
     }
-
     /// 左上が `(left, top)`、右下が `(right, bottom)` の長方形を `color` で塗る
     /// (tkinter の `create_rectangle` で、塗りだけにしたもの)。
     ///
@@ -141,6 +169,26 @@ mod tests {
         canvas.blend(-1, 0, BLACK, 1.0);
         canvas.blend(0, 2, BLACK, 1.0);
         assert_eq!(pixels, [WHITE, WHITE, WHITE, WHITE, WHITE, BLACK]);
+    }
+
+    // フォントの有無は環境によるので、Segoe UI Emoji がある Windows でだけ確かめる
+    #[cfg(windows)]
+    #[test]
+    fn draws_color_emoji() {
+        use crate::font::{Fonts, find_glyph};
+
+        let fonts = Fonts::load().unwrap();
+        let faces = fonts.faces();
+        let (face, id) = find_glyph(&faces, '😀', false).unwrap();
+        let mut pixels = vec![WHITE; 40 * 40];
+        let mut canvas = Canvas::new(&mut pixels, 40, 40);
+        canvas.draw_glyph(face, id, 20.0, 20.0, 32.0, BLACK);
+        // 文字の色 (黒) だけでなく、顔の黄色 (赤と緑が強く、青が弱い色) が塗られている
+        let yellow = |pixel: &u32| {
+            let (red, green, blue) = ((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
+            red > 200 && green > 150 && blue < 100
+        };
+        assert!(pixels.iter().any(yellow));
     }
 
     #[test]
