@@ -35,6 +35,9 @@ mise run check    # 整形・lint・テストがすべて通ることを確認
 
 ページの文字を、本の第2章と同じく 1 文字ずつ同じ間隔で並べて描きます。
 
+- 改行で次の行に移ります。空白だけの行は、いくつ続いても段落の区切りとして半行だけ空けます (HTML のタグの間の改行や字下げで、大きな空きができないように)。
+- `--rtl` を付けると、右から左に書く言語のように、行を右に寄せて描きます (行の中の文字は左から右のままです。ヘブライ文字やアラビア文字を右から左に並べるのは、まだ対応していません)。
+
 | 操作 | スクロールする量 |
 | --- | --- |
 | ↓ / ↑ キー | 100 ピクセル |
@@ -59,6 +62,7 @@ mise run run -- file:///C:/Users/me/page.html       # ローカルファイル
 mise run run -- "data:text/html,Hello%20world!"     # URL に埋め込んだ内容
 mise run run -- view-source:https://example.org/   # HTML のソースをそのまま表示
 mise run run -- --text https://example.org/        # ウィンドウを開かずに端末に表示
+mise run run -- --rtl https://example.org/         # 行を右に寄せて描く (--text とは一緒に使えない)
 ```
 
 - mise は Windows で、空白を含む引数をうまく渡せません。URL の中の空白は `%20` と書いてください (`target\release\my-browser.exe` を直接起動するときは、空白のままでかまいません)。

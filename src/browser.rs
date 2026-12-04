@@ -23,7 +23,7 @@ use winit::window::{Window, WindowId};
 use crate::canvas::{BLACK, BLUE, Canvas, WHITE};
 use crate::client::Client;
 use crate::font::{Font, FontError};
-use crate::layout::{DisplayItem, HEIGHT, VSTEP, WIDTH, layout, page_height, relayout};
+use crate::layout::{Direction, DisplayItem, HEIGHT, VSTEP, WIDTH, layout, page_height, relayout};
 use crate::lex::lex;
 use crate::url::{RequestError, Url};
 
@@ -58,6 +58,8 @@ pub struct Browser {
     display_list: Vec<DisplayItem>,
     /// `display_list` を並べたときの幅 (論理ピクセル)。
     layout_width: f32,
+    /// 行をどちらに寄せるか (練習問題 2-7。コマンドラインの `--rtl`)。
+    direction: Direction,
     /// どれだけ下にスクロールしたか (論理ピクセル)。
     scroll: f32,
     /// ウィンドウと描画先。イベントループが始まってから作る (winit の決まり)。
@@ -72,12 +74,15 @@ pub struct Browser {
 
 impl Browser {
     /// ブラウザを作る。文字を描くフォントを、ここで探して読み込む。
-    pub fn new() -> Result<Self, BrowserError> {
+    ///
+    /// `direction` は、行をどちらに寄せるか (練習問題 2-7)。
+    pub fn new(direction: Direction) -> Result<Self, BrowserError> {
         Ok(Self {
             client: Client::default(),
             font: Font::load()?,
             display_list: Vec::new(),
             layout_width: WIDTH,
+            direction,
             scroll: 0.0,
             window: None,
             surface: None,
@@ -93,9 +98,9 @@ impl Browser {
         // view-source: なら、HTML をタグも含めてそのまま並べる (練習問題 1-5)。
         // 並べ直すときは描画の一覧の文字を使うので、並べる前のテキストは持ち続けない
         self.display_list = if url.is_view_source() {
-            layout(&page.body, self.layout_width)
+            layout(&page.body, self.layout_width, self.direction)
         } else {
-            layout(&lex(&page.body), self.layout_width)
+            layout(&lex(&page.body), self.layout_width, self.direction)
         };
         self.scroll = 0.0;
         Ok(())
@@ -210,7 +215,8 @@ impl Browser {
             return;
         };
         if width != self.layout_width {
-            self.scroll = relayout_keeping_top(&mut self.display_list, width, self.scroll);
+            self.scroll =
+                relayout_keeping_top(&mut self.display_list, width, self.direction, self.scroll);
             self.layout_width = width;
         }
         self.scroll = clamp_scroll(self.scroll, page_height(&self.display_list), height);
@@ -370,11 +376,16 @@ fn page_step(view_height: f32) -> f32 {
 /// 並べ直す前に画面のいちばん上に見えていた文字 (中心が画面の上端と同じか下にある最初の文字) を
 /// 覚えておき、並べ直したあとも、その文字が画面の同じ高さに見えるようにする。
 /// 並べ直しても項目の順は変わらないので、その文字は一覧の同じ位置にある。
-fn relayout_keeping_top(display_list: &mut [DisplayItem], width: f32, scroll: f32) -> f32 {
+fn relayout_keeping_top(
+    display_list: &mut [DisplayItem],
+    width: f32,
+    direction: Direction,
+    scroll: f32,
+) -> f32 {
     // 一覧は上の行から順に並んでいるので、二分探索で探せる
     let index = display_list.partition_point(|item| item.y < scroll);
     let offset = display_list.get(index).map(|item| item.y - scroll);
-    relayout(display_list, width);
+    relayout(display_list, width, direction);
     match (offset, display_list.get(index)) {
         (Some(offset), Some(item)) => item.y - offset,
         // 画面より下に文字がない (空のページなど) なら、そのまま
@@ -550,7 +561,7 @@ mod tests {
 
     #[test]
     fn keeps_top_character_in_place_when_relayout() {
-        let mut display_list = layout(&"a".repeat(1000), WIDTH);
+        let mut display_list = layout(&"a".repeat(1000), WIDTH, Direction::Ltr);
         // 幅 800 では 1 行 60 文字。中心が 180 の 10 行目 (540 文字目から) が、上端から 5 の位置に見える
         let scroll = VSTEP * 10.0 - 5.0;
         let top = display_list.partition_point(|item| item.y < scroll);
@@ -558,7 +569,7 @@ mod tests {
         assert_eq!(display_list[top].y - scroll, 5.0);
 
         // 幅を狭めて並べ直しても、540 文字目は上端から 5 の位置に見える
-        let scroll = relayout_keeping_top(&mut display_list, 400.0, scroll);
+        let scroll = relayout_keeping_top(&mut display_list, 400.0, Direction::Ltr, scroll);
         assert_eq!(display_list[top].y - scroll, 5.0);
         // 幅 400 では 1 行 29 文字なので、540 文字目は 19 行目 (中心 342) に移っている
         assert_eq!(display_list[top].y, VSTEP * 19.0);
@@ -566,6 +577,9 @@ mod tests {
 
     #[test]
     fn keeps_scroll_when_nothing_below() {
-        assert_eq!(relayout_keeping_top(&mut [], 400.0, 30.0), 30.0);
+        assert_eq!(
+            relayout_keeping_top(&mut [], 400.0, Direction::Ltr, 30.0),
+            30.0
+        );
     }
 }

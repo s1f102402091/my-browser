@@ -12,6 +12,10 @@ pub const HEIGHT: f32 = 600.0;
 pub const HSTEP: f32 = 13.0;
 pub const VSTEP: f32 = 18.0;
 
+/// 段落の区切り (空白だけの行) で、行の間隔に足す量 (練習問題 2-1)。
+/// 段落の間は `VSTEP` の 1.5 倍になる。
+const PARAGRAPH_GAP: f32 = VSTEP / 2.0;
+
 /// 描画の一覧の 1 項目。`(x, y)` を中心に、文字 `c` を描く
 /// (本の `(cursor_x, cursor_y, c)`。中心に描くのは tkinter の `create_text` と同じ)。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,37 +25,81 @@ pub struct DisplayItem {
     pub c: char,
 }
 
+/// 行をどちらに寄せるか (練習問題 2-7)。
+///
+/// どちらでも、行の中の文字は左から右に並べる。右から左に書く文字 (ヘブライ文字や
+/// アラビア文字) の並べ方は、まだ扱わない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    /// 左から右に書く言語 (左に寄せる)。
+    #[default]
+    Ltr,
+    /// 右から左に書く言語 (右に寄せる。コマンドラインの `--rtl`)。
+    Rtl,
+}
+
 /// テキストを 1 文字ずつ左から右へ並べ、幅 `width` の右端に近づいたら次の行に折り返す。
+/// 改行では次の行に移り、空白だけの行は段落の区切りとして少し空ける (練習問題 2-1)。
 ///
 /// 項目は文字の数だけ作るので、最初に文字の数を数えて、その大きさの領域を一度で確保する
-/// (伸ばしながら追加すると、最大で 2 倍近い領域を使うため)。
-pub fn layout(text: &str, width: f32) -> Vec<DisplayItem> {
+/// (伸ばしながら追加すると、最大で 2 倍近い領域を使うため)。改行も描かない項目として残し、
+/// 並べ直すときに使う。
+pub fn layout(text: &str, width: f32, direction: Direction) -> Vec<DisplayItem> {
     let mut display_list = Vec::with_capacity(text.chars().count());
-    let mut cursor = Cursor::new(width);
-    for c in text.chars() {
-        let (x, y) = cursor.advance();
-        display_list.push(DisplayItem { x, y, c });
-    }
+    display_list.extend(text.chars().map(|c| DisplayItem { x: 0.0, y: 0.0, c }));
+    relayout(&mut display_list, width, direction);
     display_list
 }
 
-/// 描画の一覧を、幅 `width` で並べ直す (練習問題 2-3)。
+/// 描画の一覧を、幅 `width` で並べ直す (練習問題 2-3)。`layout` も、これで位置を決める。
 ///
 /// 本はテキストをもう一度 `layout` に渡すが、一覧の項目は文字の順に並び、文字そのものも持っている
 /// ので、位置だけを付け直せば同じ結果になる。並べる前のテキストを持ち続けずに済み、
 /// 領域も確保し直さない。
-pub fn relayout(display_list: &mut [DisplayItem], width: f32) {
+pub fn relayout(display_list: &mut [DisplayItem], width: f32, direction: Direction) {
     let mut cursor = Cursor::new(width);
-    for item in display_list {
-        (item.x, item.y) = cursor.advance();
+    for item in display_list.iter_mut() {
+        (item.x, item.y) = cursor.advance(item.c);
+    }
+    if direction == Direction::Rtl {
+        align_right(display_list, width);
     }
 }
 
-/// 次の文字を置く位置 (本の `cursor_x, cursor_y`)。
+/// 行ごとに、見える文字の右端が、右端から `HSTEP` のところに来るようにずらす (練習問題 2-7)。
+///
+/// 左に寄せたときの左の余白と同じ幅を、右に空ける。行末の空白は、寄せる幅に数えない。
+/// 一覧は上の行から順に並び、同じ行の項目は同じ `y` を持つ。
+fn align_right(display_list: &mut [DisplayItem], width: f32) {
+    for line in display_list.chunk_by_mut(|a, b| a.y == b.y) {
+        let right = line
+            .iter()
+            .rev()
+            .find(|item| !item.c.is_whitespace() && !item.c.is_control())
+            .map(|item| item.x);
+        // 空白だけの行は、見えるものがないので動かさない
+        let Some(right) = right else {
+            continue;
+        };
+        // 極端に狭い画面で左にはみ出さないよう、左には動かさない
+        let shift = (width - HSTEP - right).max(0.0);
+        for item in line {
+            item.x += shift;
+        }
+    }
+}
+
+/// 次の文字を置く位置 (本の `cursor_x, cursor_y`) と、改行の扱いに使う行の状態。
 struct Cursor {
     x: f32,
     y: f32,
     width: f32,
+    /// 今の行 (前の改行から後) に、空白以外の文字がある。
+    line_has_text: bool,
+    /// 今の段 (画面の上の 1 行。折り返すと次の段に移る) に、空白以外の文字がある。
+    row_has_text: bool,
+    /// 前の文字のある行のあとに、段落の区切りの間隔をもう空けた (ページの最初も空けない)。
+    gap_added: bool,
 }
 
 impl Cursor {
@@ -61,18 +109,56 @@ impl Cursor {
             x: HSTEP,
             y: VSTEP,
             width,
+            line_has_text: false,
+            row_has_text: false,
+            gap_added: true,
         }
     }
 
-    /// 今の位置を返し、次の文字の位置に進める。右端に近づいたら次の行に折り返す。
-    fn advance(&mut self) -> (f32, f32) {
+    /// 文字 `c` を置く位置を返し、次の文字の位置に進める。右端に近づいたら次の行に折り返す。
+    fn advance(&mut self, c: char) -> (f32, f32) {
         let position = (self.x, self.y);
-        self.x += HSTEP;
-        if self.x >= self.width - HSTEP {
-            self.y += VSTEP;
-            self.x = HSTEP;
+        match c {
+            '\n' => self.end_line(),
+            // CR は幅を取らない (CRLF の改行を、LF と同じに見せる)
+            '\r' => {}
+            _ => {
+                if !c.is_whitespace() {
+                    self.line_has_text = true;
+                    self.row_has_text = true;
+                }
+                self.x += HSTEP;
+                if self.x >= self.width - HSTEP {
+                    // 空白だけの行は高さを取らないので、右端まで来ても下げずに左端に戻るだけ
+                    if self.line_has_text {
+                        self.y += VSTEP;
+                        self.row_has_text = false;
+                    }
+                    self.x = HSTEP;
+                }
+            }
         }
         position
+    }
+
+    /// 改行で行を終え、次の行の左端に移る (練習問題 2-1)。
+    ///
+    /// 空白だけの行は高さを取らず、いくつ続いても、まとめて段落の区切りとして
+    /// `PARAGRAPH_GAP` だけ空ける (HTML のタグの間の改行や字下げで、大きな空きができないように)。
+    fn end_line(&mut self) {
+        if self.line_has_text {
+            // 折り返した直後 (次の段に空白しか置いていない) なら、もう次の行にいる
+            if self.row_has_text {
+                self.y += VSTEP;
+            }
+            self.gap_added = false;
+        } else if !self.gap_added {
+            self.y += PARAGRAPH_GAP;
+            self.gap_added = true;
+        }
+        self.x = HSTEP;
+        self.line_has_text = false;
+        self.row_has_text = false;
     }
 }
 
@@ -91,10 +177,20 @@ mod tests {
         DisplayItem { x, y, c }
     }
 
+    /// 左に寄せて並べる。
+    fn ltr(text: &str, width: f32) -> Vec<DisplayItem> {
+        layout(text, width, Direction::Ltr)
+    }
+
+    /// 文字 `c` が最初に出てくる項目。
+    fn find(display_list: &[DisplayItem], c: char) -> DisplayItem {
+        *display_list.iter().find(|item| item.c == c).unwrap()
+    }
+
     #[test]
     fn places_characters_from_left_to_right() {
         assert_eq!(
-            layout("日本a", WIDTH),
+            ltr("日本a", WIDTH),
             [
                 item(HSTEP, VSTEP, '日'),
                 item(HSTEP * 2.0, VSTEP, '本'),
@@ -108,7 +204,7 @@ mod tests {
         // 1 行に入るのは、x が WIDTH - HSTEP に届く手前まで (13, 26, ..., 780 の 60 文字)
         let per_line = ((WIDTH - HSTEP) / HSTEP).ceil() as usize - 1;
         assert_eq!(per_line, 60);
-        let display_list = layout(&"あ".repeat(per_line + 1), WIDTH);
+        let display_list = ltr(&"あ".repeat(per_line + 1), WIDTH);
         assert_eq!(display_list[per_line - 1], item(HSTEP * 60.0, VSTEP, 'あ'));
         assert_eq!(display_list[per_line], item(HSTEP, VSTEP * 2.0, 'あ'));
     }
@@ -116,46 +212,149 @@ mod tests {
     #[test]
     fn wraps_at_the_given_width() {
         // 幅 100 なら x が 87 に届く手前まで (13, 26, ..., 78 の 6 文字)
-        let display_list = layout(&"a".repeat(7), 100.0);
+        let display_list = ltr(&"a".repeat(7), 100.0);
         assert_eq!(display_list[5], item(HSTEP * 6.0, VSTEP, 'a'));
         assert_eq!(display_list[6], item(HSTEP, VSTEP * 2.0, 'a'));
         // 極端に狭くても止まらず、1 行に 1 文字ずつ並ぶ
         assert_eq!(
-            layout("ab", 0.0),
+            ltr("ab", 0.0),
             [item(HSTEP, VSTEP, 'a'), item(HSTEP, VSTEP * 2.0, 'b')]
         );
     }
 
     #[test]
-    fn treats_newline_as_a_character_like_the_book() {
-        // 改行で行を変えるのは練習問題 2-1 で扱う
-        assert_eq!(layout("a\nb", WIDTH)[1], item(HSTEP * 2.0, VSTEP, '\n'));
+    fn starts_new_line_at_newline() {
+        let display_list = ltr("ab\ncd", WIDTH);
+        // 改行は描かない項目として、行の終わりに残る
+        assert_eq!(display_list[2], item(HSTEP * 3.0, VSTEP, '\n'));
+        assert_eq!(display_list[3], item(HSTEP, VSTEP * 2.0, 'c'));
+        assert_eq!(display_list.len(), 5);
+    }
+
+    #[test]
+    fn turns_blank_lines_into_one_paragraph_gap() {
+        // 空行が 1 つでも 3 つでも、段落の間は VSTEP の 1.5 倍
+        let one = ltr("a\n\nb", WIDTH);
+        let three = ltr("a\n\n\n\nb", WIDTH);
+        assert_eq!(
+            find(&one, 'b'),
+            item(HSTEP, VSTEP * 2.0 + PARAGRAPH_GAP, 'b')
+        );
+        assert_eq!(find(&three, 'b'), find(&one, 'b'));
+        // 空白やタブだけの行も空行として扱う (字下げされた HTML のタグの間など)
+        let indented = ltr("a\n  \t\n   \nb", WIDTH);
+        assert_eq!(find(&indented, 'b'), find(&one, 'b'));
+        // 1 つの改行では間を空けない
+        assert_eq!(
+            find(&ltr("a\nb", WIDTH), 'b'),
+            item(HSTEP, VSTEP * 2.0, 'b')
+        );
+    }
+
+    #[test]
+    fn does_not_leave_gap_at_top() {
+        assert_eq!(
+            find(&ltr("\n\n  \nab", WIDTH), 'a'),
+            item(HSTEP, VSTEP, 'a')
+        );
+    }
+
+    #[test]
+    fn newline_right_after_wrapping_does_not_add_empty_line() {
+        // 1 行にちょうど 60 文字並べて折り返した直後の改行では、もう 1 行下げない
+        let display_list = ltr(&format!("{}\nb", "a".repeat(60)), WIDTH);
+        assert_eq!(find(&display_list, 'b'), item(HSTEP, VSTEP * 2.0, 'b'));
+    }
+
+    #[test]
+    fn trailing_spaces_after_wrapping_do_not_add_empty_line() {
+        // 折り返した次の段に空白しかないまま改行しても、空の段を作らない
+        let display_list = ltr(&format!("{}  \nb", "a".repeat(60)), WIDTH);
+        assert_eq!(find(&display_list, 'b'), item(HSTEP, VSTEP * 2.0, 'b'));
+    }
+
+    #[test]
+    fn long_blank_lines_take_no_height() {
+        // 幅 200 (1 行 14 文字) より長い字下げだけの行も、高さを取らない
+        let display_list = ltr(
+            &format!("a\n{}\n{}b", " ".repeat(30), " ".repeat(20)),
+            200.0,
+        );
+        let b = find(&display_list, 'b');
+        assert_eq!(b.y, VSTEP * 2.0 + PARAGRAPH_GAP);
+        // 行頭の長い空白は、右端まで来たら左端に戻る (20 個なら 14 個目で戻り、b は 7 文字目)
+        assert_eq!(b.x, HSTEP * 7.0);
+    }
+
+    #[test]
+    fn carriage_return_takes_no_space() {
+        // CRLF の改行は、LF だけのときと同じ位置になる
+        let crlf = ltr("ab\r\ncd\r\n\r\ne", WIDTH);
+        let lf = ltr("ab\ncd\n\ne", WIDTH);
+        for c in ['c', 'd', 'e'] {
+            assert_eq!(find(&crlf, c), find(&lf, c));
+        }
+        assert_eq!(
+            find(&ltr("a\rb", WIDTH), 'b'),
+            item(HSTEP * 2.0, VSTEP, 'b')
+        );
+    }
+
+    #[test]
+    fn aligns_lines_to_the_right_for_rtl() {
+        let display_list = layout("ab\ncd e  \n", 200.0, Direction::Rtl);
+        // 行の最後の見える文字の中心が、右端から HSTEP (200 - 13 = 187) に来る
+        assert_eq!(find(&display_list, 'a'), item(174.0, VSTEP, 'a'));
+        assert_eq!(find(&display_list, 'b'), item(187.0, VSTEP, 'b'));
+        // 行の中は左から右のまま。行末の空白は寄せる幅に数えない
+        assert_eq!(find(&display_list, 'c'), item(148.0, VSTEP * 2.0, 'c'));
+        assert_eq!(find(&display_list, 'e'), item(187.0, VSTEP * 2.0, 'e'));
+    }
+
+    #[test]
+    fn aligns_wrapped_lines_to_the_right_for_rtl() {
+        // 幅 200 なら 1 行に 14 文字。折り返した行も、それぞれ右に寄せる
+        let display_list = layout(&"a".repeat(15), 200.0, Direction::Rtl);
+        assert_eq!(display_list[13], item(187.0, VSTEP, 'a'));
+        assert_eq!(display_list[0], item(187.0 - HSTEP * 13.0, VSTEP, 'a'));
+        assert_eq!(display_list[14], item(187.0, VSTEP * 2.0, 'a'));
+    }
+
+    #[test]
+    fn never_shifts_left_in_tiny_windows_for_rtl() {
+        // 幅 20 では 1 行 1 文字で、右に寄せる余地がない
+        let display_list = layout("ab", 20.0, Direction::Rtl);
+        assert_eq!(display_list[0], item(HSTEP, VSTEP, 'a'));
+        assert_eq!(display_list[1], item(HSTEP, VSTEP * 2.0, 'b'));
     }
 
     #[test]
     fn allocates_exactly_one_item_per_character() {
-        let display_list = layout("日本語のテキスト", WIDTH);
-        assert_eq!(display_list.len(), 8);
-        assert_eq!(display_list.capacity(), 8);
-        assert!(layout("", WIDTH).is_empty());
+        let display_list = ltr("日本語の\nテキスト", WIDTH);
+        assert_eq!(display_list.len(), 9);
+        assert_eq!(display_list.capacity(), 9);
+        assert!(ltr("", WIDTH).is_empty());
     }
 
     #[test]
     fn relayout_gives_the_same_result_as_layout() {
-        let text = "日本語のテキストと text".repeat(20);
-        let mut display_list = layout(&text, WIDTH);
-        relayout(&mut display_list, 200.0);
-        assert_eq!(display_list, layout(&text, 200.0));
+        let text = "日本語のテキストと text\n\n  詩の行\r\n".repeat(20);
+        for direction in [Direction::Ltr, Direction::Rtl] {
+            let mut display_list = layout(&text, WIDTH, direction);
+            relayout(&mut display_list, 200.0, direction);
+            assert_eq!(display_list, layout(&text, 200.0, direction));
+            relayout(&mut display_list, WIDTH, direction);
+            assert_eq!(display_list, layout(&text, WIDTH, direction));
+        }
         // 幅 200 なら 1 行に 14 文字 (13, 26, ..., 182) なので、280 文字は 20 行
+        let display_list = ltr(&"日本語のテキストと text".repeat(20), 200.0);
         assert_eq!(display_list.last().map(|item| item.y), Some(VSTEP * 20.0));
-        relayout(&mut display_list, WIDTH);
-        assert_eq!(display_list, layout(&text, WIDTH));
     }
 
     #[test]
     fn measures_page_height_with_bottom_margin() {
         assert_eq!(page_height(&[]), 0.0);
-        let display_list = layout(&"a".repeat(7), 100.0);
+        let display_list = ltr(&"a".repeat(7), 100.0);
         // 2 行目の中心 (36) の下に VSTEP の余白
         assert_eq!(page_height(&display_list), VSTEP * 3.0);
     }
