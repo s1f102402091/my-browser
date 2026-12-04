@@ -1,33 +1,44 @@
-//! テキストの配置 (本の `layout`)。どの文字をどこに描くかを決め、描画の一覧を作る。
+//! テキストの配置 (本の `Layout`)。単語をどこに、どのフォントで描くかを決め、描画の一覧を作る。
 //!
-//! ウィンドウや描画とは切り離してあるので、画面のない環境 (CI) でもテストできる。
-//! 座標は、画面の拡大率を掛ける前の大きさ (論理ピクセル) で表す。
+//! 第3章で、1 文字ずつ同じ間隔で並べる方法から、単語ごとに幅を測って並べる方法に変える。
+//! 幅と高さはフォントで測るが、測り方 (`Measure`) は外から受け取るので、フォントのない環境 (CI)
+//! でも固定の幅でテストできる。座標は、画面の拡大率を掛ける前の大きさ (論理ピクセル) で表す。
+
+use unicode_linebreak::linebreaks;
+
+use crate::lex::Token;
 
 /// ウィンドウを開くときの幅と高さ (本の `WIDTH, HEIGHT`)。開いたあとは大きさを変えられる
 /// (練習問題 2-3)。
 pub const WIDTH: f32 = 800.0;
 pub const HEIGHT: f32 = 600.0;
 
-/// 文字を並べる間隔 (本の `HSTEP, VSTEP`)。横は 1 文字ごと、縦は 1 行ごとに進む量。
+/// 左右の余白と、ページの上下の余白・段落の間隔 (本の `HSTEP, VSTEP`)。
 pub const HSTEP: f32 = 13.0;
 pub const VSTEP: f32 = 18.0;
 
-/// 段落の区切り (空白だけの行) で、行の間隔に足す量 (練習問題 2-1)。
-/// 段落の間は `VSTEP` の 1.5 倍になる。
-const PARAGRAPH_GAP: f32 = VSTEP / 2.0;
+/// 本文の文字の大きさ (ポイント。本の `self.size = 12`)。
+const BASE_SIZE: i32 = 12;
 
-/// 描画の一覧の 1 項目。`(x, y)` を中心に、文字 `c` を描く
-/// (本の `(cursor_x, cursor_y, c)`。中心に描くのは tkinter の `create_text` と同じ)。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DisplayItem {
-    pub x: f32,
-    pub y: f32,
-    pub c: char,
-}
+/// `<small>` と `<big>` で文字の大きさを変える量 (ポイント。本と同じ)。
+const SMALL_STEP: i32 = 2;
+const BIG_STEP: i32 = 4;
+
+/// 描く文字の大きさの範囲 (ポイント)。`<big>` や `<small>` を何重にしても、この範囲に収める。
+/// 細工されたページの巨大な字形で、描くのが極端に遅くなったり、メモリを使ったりしないように。
+const MIN_SIZE: u8 = 1;
+const MAX_SIZE: u8 = 96;
+
+/// 1 ポイントのピクセル数。tkinter は、画面が 96 dpi のとき 1 ポイントを 96 / 72 ピクセルとして
+/// 描く (本の画面の大きさ)。本文の 12 ポイントは 16 ピクセルになる。
+const PIXELS_PER_POINT: f32 = 96.0 / 72.0;
+
+/// 行の高さを、アセントとディセントの何倍にするか (本の `1.25`)。
+const LEADING: f32 = 1.25;
 
 /// 行をどちらに寄せるか (練習問題 2-7)。
 ///
-/// どちらでも、行の中の文字は左から右に並べる。右から左に書く文字 (ヘブライ文字や
+/// どちらでも、行の中の単語は左から右に並べる。右から左に書く文字 (ヘブライ文字や
 /// アラビア文字) の並べ方は、まだ扱わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Direction {
@@ -38,364 +49,805 @@ pub enum Direction {
     Rtl,
 }
 
-/// テキストを 1 文字ずつ左から右へ並べ、幅 `width` の右端に近づいたら次の行に折り返す。
-/// 改行では次の行に移り、空白だけの行は段落の区切りとして少し空ける (練習問題 2-1)。
-///
-/// 項目は文字の数だけ作るので、最初に文字の数を数えて、その大きさの領域を一度で確保する
-/// (伸ばしながら追加すると、最大で 2 倍近い領域を使うため)。改行も描かない項目として残し、
-/// 並べ直すときに使う。
-pub fn layout(text: &str, width: f32, direction: Direction) -> Vec<DisplayItem> {
-    let mut display_list = Vec::with_capacity(text.chars().count());
-    display_list.extend(text.chars().map(|c| DisplayItem { x: 0.0, y: 0.0, c }));
-    relayout(&mut display_list, width, direction);
-    display_list
+/// 文字の太さ (本の `weight`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Weight {
+    #[default]
+    Normal,
+    Bold,
 }
 
-/// 描画の一覧を、幅 `width` で並べ直す (練習問題 2-3)。`layout` も、これで位置を決める。
-///
-/// 本はテキストをもう一度 `layout` に渡すが、一覧の項目は文字の順に並び、文字そのものも持っている
-/// ので、位置だけを付け直せば同じ結果になる。並べる前のテキストを持ち続けずに済み、
-/// 領域も確保し直さない。
-pub fn relayout(display_list: &mut [DisplayItem], width: f32, direction: Direction) {
-    let mut cursor = Cursor::new(width);
-    for item in display_list.iter_mut() {
-        (item.x, item.y) = cursor.advance(item.c);
-    }
-    if direction == Direction::Rtl {
-        align_right(display_list, width);
-    }
+/// 文字の傾き (本の `style`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Style {
+    /// 傾けない (本の `"roman"`)。
+    #[default]
+    Roman,
+    Italic,
 }
 
-/// 行ごとに、見える文字の右端が、右端から `HSTEP` のところに来るようにずらす (練習問題 2-7)。
-///
-/// 左に寄せたときの左の余白と同じ幅を、右に空ける。行末の空白は、寄せる幅に数えない。
-/// 一覧は上の行から順に並び、同じ行の項目は同じ `y` を持つ。
-fn align_right(display_list: &mut [DisplayItem], width: f32) {
-    for line in display_list.chunk_by_mut(|a, b| a.y == b.y) {
-        let right = line
-            .iter()
-            .rev()
-            .find(|item| !item.c.is_whitespace() && !item.c.is_control())
-            .map(|item| item.x);
-        // 空白だけの行は、見えるものがないので動かさない
-        let Some(right) = right else {
-            continue;
-        };
-        // 極端に狭い画面で左にはみ出さないよう、左には動かさない
-        let shift = (width - HSTEP - right).max(0.0);
-        for item in line {
-            item.x += shift;
-        }
+/// 単語を描くフォントの大きさ・太さ・傾き (本の `tkinter.font.Font` の引数)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Font {
+    /// 大きさ (ポイント)。
+    pub size: u8,
+    pub weight: Weight,
+    pub style: Style,
+}
+
+impl Font {
+    /// 1 em の大きさ (論理ピクセル)。
+    pub fn pixels(self) -> f32 {
+        f32::from(self.size) * PIXELS_PER_POINT
     }
 }
 
-/// 次の文字を置く位置 (本の `cursor_x, cursor_y`) と、改行の扱いに使う行の状態。
-struct Cursor {
-    x: f32,
-    y: f32,
+/// フォントのアセントとディセント (本の `font.metrics()`)。どちらもベースラインからの距離で、
+/// 正の値 (論理ピクセル)。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+/// 文字の幅と高さを測る (本の `font.measure` と `font.metrics`)。
+pub trait Measure {
+    /// `text` を `font` で描いたときの幅 (論理ピクセル)。
+    fn measure(&self, text: &str, font: Font) -> f32;
+    /// `font` のアセントとディセント。
+    fn metrics(&self, font: Font) -> Metrics;
+}
+
+/// 描画の一覧 (本の `display_list`)。
+///
+/// 本の一覧の項目は `(x, y, 単語, フォント)` で、単語ごとに文字列を作る。日本語は 1 文字ずつが
+/// 単語になるので、そのままでは大きなページで文字列が数万個になる (ja.wikipedia の「日本」で
+/// 約 +9 MB の見積もり)。そこで単語の文字は 1 本の文字列 `text` に順につなげて持ち、項目には
+/// 位置と範囲とフォントだけを持たせる。
+///
+/// ウィンドウの大きさを変えたら、この一覧の単語を並べ直す (練習問題 2-3。並べる前のトークンは
+/// 持ち続けない)。読み込んだページの本文より長く使うので、借用ではなく所有する。
+#[derive(Debug, Default)]
+pub struct DisplayList {
+    /// 単語の文字を、並べる順につなげたもの (単語の間の空白は含まない)。
+    text: String,
+    items: Vec<DisplayItem>,
+    /// 最後の単語のあとにあった区切り (並べ直すときに、ページの高さを同じにするため)。
+    end: Gap,
+    /// ページ全体の高さ。
+    height: f32,
+}
+
+impl DisplayList {
+    /// 項目と、その単語を、並べた順に返す。
+    pub fn iter(&self) -> impl Iterator<Item = (&DisplayItem, &str)> {
+        (0..self.items.len()).map(|i| (&self.items[i], word(&self.text, &self.items, i)))
+    }
+
+    /// 項目の一覧。上の行から順に並んでいる (同じ行の中は左から順)。
+    pub fn items(&self) -> &[DisplayItem] {
+        &self.items
+    }
+
+    /// ページ全体の高さ。最後の行の下にも、最初の行の上と同じ `VSTEP` の余白を空ける。
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+}
+
+/// 描画の一覧の 1 項目。左上が `(x, y)` になるように (本の `anchor='nw'`)、単語を `font` で描く。
+///
+/// 日本語のページでは項目が数万個になるので、16 バイトに収める。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayItem {
+    pub x: f32,
+    pub y: f32,
+    /// 一覧の `text` の中で、単語が始まる位置。単語は次の項目の始まり (最後なら `text` の終わり)
+    /// まで続く。
+    start: u32,
+    pub font: Font,
+    /// 前の単語とのあいだにあった区切り。
+    gap: Gap,
+}
+
+/// 一覧の `i` 番目の単語。
+fn word<'t>(text: &'t str, items: &[DisplayItem], i: usize) -> &'t str {
+    let start = items[i].start as usize;
+    let end = items
+        .get(i + 1)
+        .map_or(text.len(), |next| next.start as usize);
+    &text[start..end]
+}
+
+/// 単語の前にあった区切り。並べ直すときにも同じところで空白を入れ、行を変えるために持つ。
+///
+/// 項目を 16 バイトに収めるため、1 バイトに詰める。最下位のビットが空白、次のビットが改行
+/// (`<br>` か `</p>`)、残りの 6 ビットが段落の終わり (`</p>`) の数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Gap(u8);
+
+impl Gap {
+    const SPACE: u8 = 0b01;
+    const LINE_BREAK: u8 = 0b10;
+    const PARAGRAPH_SHIFT: u32 = 2;
+    /// 数えられる段落の終わりの数。これより多く続いても、空ける間隔は増やさない。
+    const MAX_PARAGRAPHS: u8 = u8::MAX >> Self::PARAGRAPH_SHIFT;
+
+    fn space(self) -> bool {
+        self.0 & Self::SPACE != 0
+    }
+
+    fn line_break(self) -> bool {
+        self.0 & Self::LINE_BREAK != 0
+    }
+
+    fn paragraphs(self) -> u8 {
+        self.0 >> Self::PARAGRAPH_SHIFT
+    }
+
+    fn with_space(self) -> Self {
+        Self(self.0 | Self::SPACE)
+    }
+
+    fn with_line_break(self) -> Self {
+        Self(self.0 | Self::LINE_BREAK)
+    }
+
+    /// 段落の終わり (`</p>`) を足す。本と同じく、行を変えてから `VSTEP` だけ空ける。
+    fn with_paragraph(self) -> Self {
+        let count = (self.paragraphs() + 1).min(Self::MAX_PARAGRAPHS);
+        Self(self.0 | Self::LINE_BREAK).with_paragraphs(count)
+    }
+
+    fn with_paragraphs(self, count: u8) -> Self {
+        let flags = self.0 & (Self::SPACE | Self::LINE_BREAK);
+        Self(flags | count << Self::PARAGRAPH_SHIFT)
+    }
+}
+
+/// トークンを並べて、描画の一覧を作る (本の `Layout(tokens).display_list`)。
+///
+/// 文字の幅と高さは `measure` で測り、幅 `width` の右端の手前で折り返す。
+///
+/// トークンは 2 回読む。1 回目で単語の数と文字の量を数え、その大きさの領域を一度で確保してから、
+/// 2 回目で並べる (伸ばしながら足すと、最大で 2 倍近い領域を使うため。第2章と同じ考え方)。
+/// トークンの列 (`lex` の戻り値) は本文を指す位置を持つだけなので、写しても安い。
+pub fn layout<'a, M: Measure>(
+    tokens: impl IntoIterator<Item = Token<'a>> + Clone,
+    measure: &M,
     width: f32,
-    /// 今の行 (前の改行から後) に、空白以外の文字がある。
-    line_has_text: bool,
-    /// 今の段 (画面の上の 1 行。折り返すと次の段に移る) に、空白以外の文字がある。
-    row_has_text: bool,
-    /// 前の文字のある行のあとに、段落の区切りの間隔をもう空けた (ページの最初も空けない)。
-    gap_added: bool,
+    direction: Direction,
+) -> DisplayList {
+    let (words, bytes) = count_words(tokens.clone());
+    let mut layout = Layout::new(measure, width, direction);
+    layout.display_list.items.reserve_exact(words);
+    layout.display_list.text.reserve_exact(bytes);
+    for token in tokens {
+        layout.token(&token);
+    }
+    layout.finish()
 }
 
-impl Cursor {
-    /// 幅 `width` の画面の、左上の最初の位置。
-    fn new(width: f32) -> Self {
+/// トークンの中の単語の数と、単語の文字のバイト数 (`Layout` と同じ分け方で数える)。
+///
+/// 単語の中の空白をまとめる分 (`push_collapsed`) は数えないので、バイト数は多めになりうる。
+fn count_words<'a>(tokens: impl IntoIterator<Item = Token<'a>>) -> (usize, usize) {
+    let (mut words, mut bytes) = (0, 0);
+    for token in tokens {
+        if let Token::Text(text) = token {
+            for segment in segments(&text).filter(|segment| !segment.word.is_empty()) {
+                words += 1;
+                bytes += segment.word.len();
+            }
+        }
+    }
+    (words, bytes)
+}
+
+/// テキストを、折り返せる位置で区切った 1 区間。
+struct Segment<'t> {
+    /// 区間の前後の空白を除いたもの (空白だけの区間なら空)。
+    word: &'t str,
+    space_before: bool,
+    space_after: bool,
+}
+
+/// テキストを、折り返せる位置ごとの区間に分ける。
+///
+/// 本は空白で単語に分ける (`text.split()`) が、日本語には空白がないので、Unicode の改行の規則
+/// (UAX #14) で折り返せる位置ごとに分ける。英語などでは空白のあとが折り返せる位置なので、
+/// 本と同じく単語ごとになる。
+fn segments(text: &str) -> impl Iterator<Item = Segment<'_>> {
+    let mut start = 0;
+    linebreaks(text).map(move |(end, _)| {
+        let segment = &text[start..end];
+        start = end;
+        Segment {
+            word: segment.trim_matches(is_space),
+            space_before: segment.starts_with(is_space),
+            space_after: segment.ends_with(is_space),
+        }
+    })
+}
+
+/// 描画の一覧を、幅 `width` で並べ直す (練習問題 2-3)。
+///
+/// 本はトークンをもう一度 `Layout` に渡すが、一覧の項目は並べた順に単語とフォントと区切りを
+/// 持っているので、位置だけを付け直せば同じ結果になる。
+pub fn relayout<M: Measure>(
+    display_list: &mut DisplayList,
+    measure: &M,
+    width: f32,
+    direction: Direction,
+) {
+    let DisplayList {
+        text,
+        items,
+        end,
+        height,
+    } = display_list;
+    let mut lines = Lines::new(measure, width, direction);
+    for i in 0..items.len() {
+        let word = word(text, items, i);
+        lines.place(items, i, word);
+    }
+    *height = lines.finish(items, *end);
+}
+
+/// トークンを順に読んで単語に分け、描画の一覧に足す (本の `Layout` の、タグとテキストを
+/// 読む部分)。行に並べるのは `Lines` に任せる。
+struct Layout<'m, M> {
+    display_list: DisplayList,
+    lines: Lines<'m, M>,
+    weight: Weight,
+    style: Style,
+    /// 文字の大きさ (ポイント)。閉じタグで元に戻せるよう、範囲に収める前の値を持つ。
+    size: i32,
+    /// 次の単語の前にある区切り。
+    gap: Gap,
+}
+
+impl<'m, M: Measure> Layout<'m, M> {
+    fn new(measure: &'m M, width: f32, direction: Direction) -> Self {
         Self {
-            x: HSTEP,
-            y: VSTEP,
-            width,
-            line_has_text: false,
-            row_has_text: false,
-            gap_added: true,
+            display_list: DisplayList::default(),
+            lines: Lines::new(measure, width, direction),
+            weight: Weight::Normal,
+            style: Style::Roman,
+            size: BASE_SIZE,
+            gap: Gap::default(),
         }
     }
 
-    /// 文字 `c` を置く位置を返し、次の文字の位置に進める。右端に近づいたら次の行に折り返す。
-    fn advance(&mut self, c: char) -> (f32, f32) {
-        let position = (self.x, self.y);
-        match c {
-            '\n' => self.end_line(),
-            // CR は幅を取らない (CRLF の改行を、LF と同じに見せる)
-            '\r' => {}
-            // 異体字セレクタやゼロ幅接合子なども、幅を取らない (練習問題 2-5)
-            c if is_zero_width(c) => {}
-            _ => {
-                if !c.is_whitespace() {
-                    self.line_has_text = true;
-                    self.row_has_text = true;
-                }
-                self.x += HSTEP;
-                if self.x >= self.width - HSTEP {
-                    // 空白だけの行は高さを取らないので、右端まで来ても下げずに左端に戻るだけ
-                    if self.line_has_text {
-                        self.y += VSTEP;
-                        self.row_has_text = false;
-                    }
-                    self.x = HSTEP;
+    /// トークンを 1 つ読む (本の `Layout.token`)。
+    fn token(&mut self, token: &Token<'_>) {
+        match token {
+            Token::Text(text) => {
+                for segment in segments(text) {
+                    self.segment(&segment);
                 }
             }
+            Token::Tag(tag) => self.tag(tag_name(tag)),
         }
-        position
     }
 
-    /// 改行で行を終え、次の行の左端に移る (練習問題 2-1)。
+    /// タグで、文字の太さ・傾き・大きさを変えたり、行を変えたりする。
     ///
-    /// 空白だけの行は高さを取らず、いくつ続いても、まとめて段落の区切りとして
-    /// `PARAGRAPH_GAP` だけ空ける (HTML のタグの間の改行や字下げで、大きな空きができないように)。
-    fn end_line(&mut self) {
-        if self.line_has_text {
-            // 折り返した直後 (次の段に空白しか置いていない) なら、もう次の行にいる
-            if self.row_has_text {
-                self.y += VSTEP;
-            }
-            self.gap_added = false;
-        } else if !self.gap_added {
-            self.y += PARAGRAPH_GAP;
-            self.gap_added = true;
+    /// 対応するのは本と同じタグだけ。ほかのタグ (`<p>` など) は無視する。
+    fn tag(&mut self, name: &str) {
+        // 大文字・小文字を区別せずに比べる。対応するタグの名前は 6 文字まで
+        let mut buffer = [0; 6];
+        let Some(lower) = buffer.get_mut(..name.len()) else {
+            return;
+        };
+        lower.copy_from_slice(name.as_bytes());
+        lower.make_ascii_lowercase();
+        match &*lower {
+            b"i" => self.style = Style::Italic,
+            b"/i" => self.style = Style::Roman,
+            b"b" => self.weight = Weight::Bold,
+            b"/b" => self.weight = Weight::Normal,
+            b"small" => self.size = self.size.saturating_sub(SMALL_STEP),
+            b"/small" => self.size = self.size.saturating_add(SMALL_STEP),
+            b"big" => self.size = self.size.saturating_add(BIG_STEP),
+            b"/big" => self.size = self.size.saturating_sub(BIG_STEP),
+            b"br" => self.gap = self.gap.with_line_break(),
+            b"/p" => self.gap = self.gap.with_paragraph(),
+            _ => {}
         }
-        self.x = HSTEP;
-        self.line_has_text = false;
-        self.row_has_text = false;
+    }
+
+    /// 折り返せる位置で区切った、テキストの 1 区間を読む。
+    ///
+    /// 前後の空白は単語の間の空白とし、本と同じく、いくつ続いても 1 つの空白にする
+    /// (改行も空白として扱う)。空白は、元の HTML で空白があったところにだけ入れる (本は単語の
+    /// たびに入れるので、「詳しくは<a>日本</a>を参照」の前後に空白ができてしまう)。
+    fn segment(&mut self, segment: &Segment<'_>) {
+        if segment.space_before {
+            self.gap = self.gap.with_space();
+        }
+        if segment.word.is_empty() {
+            return;
+        }
+        self.word(segment.word);
+        if segment.space_after {
+            self.gap = self.gap.with_space();
+        }
+    }
+
+    /// 単語を一覧に足して、行に並べる (本の `Layout.word`)。
+    fn word(&mut self, word: &str) {
+        let font = self.font();
+        let DisplayList { text, items, .. } = &mut self.display_list;
+        // 項目の始まりは 4 バイトで持つので、4 GiB を超えた先の単語は並べない
+        // (本文は 32 MiB までなので、ふつうは起こらない)
+        let Ok(start) = u32::try_from(text.len()) else {
+            return;
+        };
+        push_collapsed(text, word);
+        items.push(DisplayItem {
+            x: 0.0,
+            y: 0.0,
+            start,
+            font,
+            gap: std::mem::take(&mut self.gap),
+        });
+        let i = items.len() - 1;
+        self.lines.place(items, i, &text[start as usize..]);
+    }
+
+    /// 今の太さ・傾き・大きさのフォント (本の `get_font(self.size, self.weight, self.style)`)。
+    fn font(&self) -> Font {
+        let size = self.size.clamp(i32::from(MIN_SIZE), i32::from(MAX_SIZE));
+        Font {
+            size: u8::try_from(size).expect("u8 の範囲に収めた"),
+            weight: self.weight,
+            style: self.style,
+        }
+    }
+
+    /// 最後の行を並べて、描画の一覧を返す。
+    fn finish(mut self) -> DisplayList {
+        let list = &mut self.display_list;
+        list.height = self.lines.finish(&mut list.items, self.gap);
+        list.end = self.gap;
+        self.display_list
     }
 }
 
-/// 前の文字を絵文字として表示する印 (異体字セレクタ 16、U+FE0F)。例: ☀️ は ☀ と U+FE0F。
-pub const EMOJI_PRESENTATION: char = '\u{FE0F}';
-
-/// 幅を取らず、描かない文字か (練習問題 2-5)。
-///
-/// 異体字セレクタ (U+FE00〜U+FE0F・U+E0100〜U+E01EF)、ゼロ幅の空白や接合子 (U+200B〜U+200F)、
-/// 見えない演算子など (U+2060〜U+2064)、バイト順マーク (U+FEFF)。どれも前後の文字の見た目を
-/// 変えるための文字で、それだけを描くと「該当する文字なし」の四角になる。
-pub fn is_zero_width(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{E0100}'..='\u{E01EF}'
-    )
+/// 単語を行に並べる (本の `Layout` の `cursor_x`・`cursor_y`・`line` と `flush`)。
+/// 最初に並べるときと、並べ直すときの両方で使う。
+struct Lines<'m, M> {
+    measure: &'m M,
+    width: f32,
+    direction: Direction,
+    cursor_x: f32,
+    cursor_y: f32,
+    /// 今の行の最初の項目 (本の `self.line` の代わり。同じ行の項目は、一覧の中で続いている)。
+    line_start: usize,
+    /// 今の行の最後の単語の右端 (右に寄せるときに使う)。
+    line_right: f32,
 }
 
-/// ページ全体の高さ。最後の行の下にも、最初の行の上と同じ `VSTEP` の余白を空ける。
+impl<'m, M: Measure> Lines<'m, M> {
+    fn new(measure: &'m M, width: f32, direction: Direction) -> Self {
+        Self {
+            measure,
+            width,
+            direction,
+            cursor_x: HSTEP,
+            cursor_y: VSTEP,
+            line_start: 0,
+            line_right: HSTEP,
+        }
+    }
+
+    /// `items[i]` の単語 `word` を今の行に置く。右端を超えるなら、次の行に送る (本の `word`)。
+    /// 縦の位置は、行が終わったとき (`flush`) に決める。
+    fn place(&mut self, items: &mut [DisplayItem], i: usize, word: &str) {
+        let DisplayItem { font, gap, .. } = items[i];
+        if gap.line_break() {
+            self.flush(items, i);
+        }
+        self.cursor_y += VSTEP * f32::from(gap.paragraphs());
+        let w = self.measure.measure(word, font);
+        let mut x = self.cursor_x;
+        // 空白の幅は、本と同じく前の単語のフォントで測る。行の最初には空白を入れない
+        if gap.space() && i > self.line_start {
+            x += self.measure.measure(" ", items[i - 1].font);
+        }
+        if x + w > self.width - HSTEP {
+            self.flush(items, i);
+            x = self.cursor_x;
+        }
+        items[i].x = x;
+        self.cursor_x = x + w;
+        self.line_right = self.cursor_x;
+    }
+
+    /// 今の行 (`items[self.line_start..end]`) の単語を、同じベースラインにそろえて置き、
+    /// 次の行に移る (本の `flush`)。
+    fn flush(&mut self, items: &mut [DisplayItem], end: usize) {
+        let line = &mut items[self.line_start..end];
+        if line.is_empty() {
+            return;
+        }
+        let measure = self.measure;
+        let metrics = |item: &DisplayItem| measure.metrics(item.font);
+        let max_ascent = line
+            .iter()
+            .map(|item| metrics(item).ascent)
+            .fold(0.0, f32::max);
+        let baseline = self.cursor_y + LEADING * max_ascent;
+        for item in line.iter_mut() {
+            item.y = baseline - metrics(item).ascent;
+        }
+        let max_descent = line
+            .iter()
+            .map(|item| metrics(item).descent)
+            .fold(0.0, f32::max);
+        self.cursor_y = baseline + LEADING * max_descent;
+        // 右に寄せるときは、行の右端が、右端から `HSTEP` のところに来るようにずらす
+        // (練習問題 2-7)。極端に狭い画面で左にはみ出さないよう、左には動かさない
+        if self.direction == Direction::Rtl {
+            let shift = (self.width - HSTEP - self.line_right).max(0.0);
+            for item in line.iter_mut() {
+                item.x += shift;
+            }
+        }
+        self.cursor_x = HSTEP;
+        self.line_start = end;
+    }
+
+    /// 最後の行を並べ、ページ全体の高さを返す。`end` は最後の単語のあとにあった区切り。
+    fn finish(&mut self, items: &mut [DisplayItem], end: Gap) -> f32 {
+        self.flush(items, items.len());
+        self.cursor_y += VSTEP * f32::from(end.paragraphs());
+        self.cursor_y + VSTEP
+    }
+}
+
+/// HTML で空白として扱う文字 (空白・タブ・改行・改ページ・復帰)。
 ///
-/// 項目は上の行から順に並んでいるので、最後の項目がいちばん下にある。
-pub fn page_height(display_list: &[DisplayItem]) -> f32 {
-    display_list.last().map_or(0.0, |item| item.y + VSTEP)
+/// 本の `split()` と違い、改行しない空白 (U+00A0、`&nbsp;`) や全角の空白 (U+3000) は
+/// 文字として残す。
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
+}
+
+/// 単語 `word` を `text` に足す。単語の中の空白 (「( a」のように、規則で折り返せない空白) は
+/// 1 つの空白にまとめる。
+fn push_collapsed(text: &mut String, word: &str) {
+    let mut rest = word;
+    while let Some(at) = rest.find(is_space) {
+        text.push_str(&rest[..at]);
+        text.push(' ');
+        rest = rest[at..].trim_start_matches(is_space);
+    }
+    text.push_str(rest);
+}
+
+/// タグの名前。閉じタグは `/` も含む (`/p`)。属性と、空要素の終わりの `/` (`<br/>`) は除く。
+///
+/// 本はタグの中身全体と比べるので、`<br/>` や `<b class="x">` が効かない。
+/// HTML の正しい読み方は第4章で作る。
+fn tag_name(tag: &str) -> &str {
+    let name = tag.split(is_space).next().unwrap_or_default();
+    match name.strip_suffix('/') {
+        Some(stripped) if !stripped.is_empty() => stripped,
+        _ => name,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lex::{lex, source};
 
-    fn item(x: f32, y: f32, c: char) -> DisplayItem {
-        DisplayItem { x, y, c }
+    /// テスト用の測り方。英数字は 1 em の半分、ほかの文字は 1 em の幅。
+    /// アセントは 1 em の 3/4、ディセントは 1/4。
+    struct Fixed;
+
+    impl Measure for Fixed {
+        fn measure(&self, text: &str, font: Font) -> f32 {
+            let em = font.pixels();
+            text.chars()
+                .map(|c| if c.is_ascii() { em / 2.0 } else { em })
+                .sum()
+        }
+
+        fn metrics(&self, font: Font) -> Metrics {
+            Metrics {
+                ascent: font.pixels() * 0.75,
+                descent: font.pixels() * 0.25,
+            }
+        }
     }
 
-    /// 左に寄せて並べる。
-    fn ltr(text: &str, width: f32) -> Vec<DisplayItem> {
-        layout(text, width, Direction::Ltr)
+    /// 本文のフォント (12 ポイント = 16 ピクセル)。英数字 8、日本語 16、アセント 12、ディセント 4。
+    const NORMAL: Font = Font {
+        size: 12,
+        weight: Weight::Normal,
+        style: Style::Roman,
+    };
+
+    /// 本文のフォントの 1 行目と 2 行目の上端 (y)。行の高さは (12 + 4) × 1.25 = 20。
+    const LINE1: f32 = VSTEP + 15.0 - 12.0;
+    const LINE2: f32 = LINE1 + 20.0;
+
+    fn lay(html: &str, width: f32) -> DisplayList {
+        layout(lex(html), &Fixed, width, Direction::Ltr)
     }
 
-    /// 文字 `c` が最初に出てくる項目。
-    fn find(display_list: &[DisplayItem], c: char) -> DisplayItem {
-        *display_list.iter().find(|item| item.c == c).unwrap()
+    /// 並べた単語と、その左上。
+    fn words(display_list: &DisplayList) -> Vec<(f32, f32, &str)> {
+        display_list
+            .iter()
+            .map(|(item, word)| (item.x, item.y, word))
+            .collect()
+    }
+
+    fn find<'a>(display_list: &'a DisplayList, word: &str) -> &'a DisplayItem {
+        display_list
+            .iter()
+            .find(|(_, w)| *w == word)
+            .map(|(item, _)| item)
+            .unwrap()
     }
 
     #[test]
-    fn places_characters_from_left_to_right() {
+    fn places_words_from_left_to_right() {
+        // "Hello" は 40、空白は 8
         assert_eq!(
-            ltr("日本a", WIDTH),
+            words(&lay("Hello world", WIDTH)),
+            [(HSTEP, LINE1, "Hello"), (HSTEP + 48.0, LINE1, "world")]
+        );
+        assert!(lay("", WIDTH).iter().next().is_none());
+    }
+
+    #[test]
+    fn wraps_words_before_right_edge() {
+        // 幅 100 なら右端は 87。"aaaa" (32) を 3 つ並べると、3 つ目は 93 + 32 で入らない
+        assert_eq!(
+            words(&lay("aaaa bbbb cccc", 100.0)),
             [
-                item(HSTEP, VSTEP, '日'),
-                item(HSTEP * 2.0, VSTEP, '本'),
-                item(HSTEP * 3.0, VSTEP, 'a'),
+                (HSTEP, LINE1, "aaaa"),
+                (53.0, LINE1, "bbbb"),
+                (HSTEP, LINE2, "cccc")
+            ]
+        );
+        // 1 語で右端を超える単語は、途中で切らずにはみ出したまま置く
+        assert_eq!(
+            words(&lay("a supercalifragilistic", 100.0)),
+            [(HSTEP, LINE1, "a"), (HSTEP, LINE2, "supercalifragilistic")]
+        );
+    }
+
+    #[test]
+    fn breaks_japanese_between_characters() {
+        // 日本語は 1 文字 16。幅 100 なら 1 行に 4 文字 (13, 29, 45, 61)
+        assert_eq!(
+            words(&lay("日本語の文章", 100.0)),
+            [
+                (HSTEP, LINE1, "日"),
+                (29.0, LINE1, "本"),
+                (45.0, LINE1, "語"),
+                (61.0, LINE1, "の"),
+                (HSTEP, LINE2, "文"),
+                (29.0, LINE2, "章"),
             ]
         );
     }
 
     #[test]
-    fn wraps_before_right_edge() {
-        // 1 行に入るのは、x が WIDTH - HSTEP に届く手前まで (13, 26, ..., 780 の 60 文字)
-        let per_line = ((WIDTH - HSTEP) / HSTEP).ceil() as usize - 1;
-        assert_eq!(per_line, 60);
-        let display_list = ltr(&"あ".repeat(per_line + 1), WIDTH);
-        assert_eq!(display_list[per_line - 1], item(HSTEP * 60.0, VSTEP, 'あ'));
-        assert_eq!(display_list[per_line], item(HSTEP, VSTEP * 2.0, 'あ'));
-    }
-
-    #[test]
-    fn wraps_at_the_given_width() {
-        // 幅 100 なら x が 87 に届く手前まで (13, 26, ..., 78 の 6 文字)
-        let display_list = ltr(&"a".repeat(7), 100.0);
-        assert_eq!(display_list[5], item(HSTEP * 6.0, VSTEP, 'a'));
-        assert_eq!(display_list[6], item(HSTEP, VSTEP * 2.0, 'a'));
-        // 極端に狭くても止まらず、1 行に 1 文字ずつ並ぶ
+    fn keeps_closing_punctuation_off_line_start() {
+        // 「。」は行頭に置かない (行頭禁則) ので、前の文字と一緒に次の行に送る
+        let display_list = lay("あいうえ。", 100.0);
         assert_eq!(
-            ltr("ab", 0.0),
-            [item(HSTEP, VSTEP, 'a'), item(HSTEP, VSTEP * 2.0, 'b')]
+            words(&display_list),
+            [
+                (HSTEP, LINE1, "あ"),
+                (29.0, LINE1, "い"),
+                (45.0, LINE1, "う"),
+                (HSTEP, LINE2, "え。"),
+            ]
         );
+        // 「「」のあとでは折り返さない
+        assert_eq!(lay("「あ」", WIDTH).items().len(), 1);
     }
 
     #[test]
-    fn starts_new_line_at_newline() {
-        let display_list = ltr("ab\ncd", WIDTH);
-        // 改行は描かない項目として、行の終わりに残る
-        assert_eq!(display_list[2], item(HSTEP * 3.0, VSTEP, '\n'));
-        assert_eq!(display_list[3], item(HSTEP, VSTEP * 2.0, 'c'));
-        assert_eq!(display_list.len(), 5);
+    fn does_not_break_at_no_break_space_or_inside_emoji() {
+        assert_eq!(lay("a\u{A0}b", WIDTH).items().len(), 1);
+        // 組み合わせの絵文字 (ゼロ幅接合子でつなぐ) や、U+FE0F の付いた絵文字は分けない
+        assert_eq!(lay("👨\u{200D}👩", WIDTH).items().len(), 1);
+        assert_eq!(lay("☀\u{FE0F}", WIDTH).items().len(), 1);
     }
 
     #[test]
-    fn turns_blank_lines_into_one_paragraph_gap() {
-        // 空行が 1 つでも 3 つでも、段落の間は VSTEP の 1.5 倍
-        let one = ltr("a\n\nb", WIDTH);
-        let three = ltr("a\n\n\n\nb", WIDTH);
+    fn adds_spaces_only_where_html_has_them() {
+        // タグの前後に空白がなければ、空白を入れない
+        let display_list = lay("詳しくは<a>日本</a>を参照", WIDTH);
+        assert_eq!(find(&display_list, "日").x, HSTEP + 16.0 * 4.0);
+        assert_eq!(find(&display_list, "を").x, HSTEP + 16.0 * 6.0);
+        assert_eq!(find(&lay("a<b>b</b>", WIDTH), "b").x, HSTEP + 8.0);
+        // 空白があれば、タグをまたいでも 1 つだけ入れる
+        assert_eq!(find(&lay("a <b> b</b>", WIDTH), "b").x, HSTEP + 16.0);
+    }
+
+    #[test]
+    fn collapses_whitespace_and_newlines() {
+        let expected = lay("a b c", WIDTH);
+        let expected = words(&expected);
+        assert_eq!(words(&lay("  a\n\n  b\t\r\nc  ", WIDTH)), expected);
+        // 規則で折り返せない空白 (「(」のあと) も、1 つにまとめて単語の中に残す
+        assert_eq!(words(&lay("(  a)", WIDTH)), [(HSTEP, LINE1, "( a)")]);
+    }
+
+    #[test]
+    fn switches_fonts_by_tags() {
+        let display_list = lay(
+            "<b>a</b><i>b</i><small>c</small><big>d</big><B class=x>e</b> f",
+            WIDTH,
+        );
+        let font = |word| find(&display_list, word).font;
         assert_eq!(
-            find(&one, 'b'),
-            item(HSTEP, VSTEP * 2.0 + PARAGRAPH_GAP, 'b')
+            font("a"),
+            Font {
+                weight: Weight::Bold,
+                ..NORMAL
+            }
         );
-        assert_eq!(find(&three, 'b'), find(&one, 'b'));
-        // 空白やタブだけの行も空行として扱う (字下げされた HTML のタグの間など)
-        let indented = ltr("a\n  \t\n   \nb", WIDTH);
-        assert_eq!(find(&indented, 'b'), find(&one, 'b'));
-        // 1 つの改行では間を空けない
         assert_eq!(
-            find(&ltr("a\nb", WIDTH), 'b'),
-            item(HSTEP, VSTEP * 2.0, 'b')
+            font("b"),
+            Font {
+                style: Style::Italic,
+                ..NORMAL
+            }
         );
-    }
-
-    #[test]
-    fn does_not_leave_gap_at_top() {
+        assert_eq!(font("c"), Font { size: 10, ..NORMAL });
+        assert_eq!(font("d"), Font { size: 16, ..NORMAL });
+        // タグの名前は大文字・小文字を区別せず、属性は無視する
         assert_eq!(
-            find(&ltr("\n\n  \nab", WIDTH), 'a'),
-            item(HSTEP, VSTEP, 'a')
+            font("e"),
+            Font {
+                weight: Weight::Bold,
+                ..NORMAL
+            }
         );
+        assert_eq!(font("f"), NORMAL);
     }
 
     #[test]
-    fn newline_right_after_wrapping_does_not_add_empty_line() {
-        // 1 行にちょうど 60 文字並べて折り返した直後の改行では、もう 1 行下げない
-        let display_list = ltr(&format!("{}\nb", "a".repeat(60)), WIDTH);
-        assert_eq!(find(&display_list, 'b'), item(HSTEP, VSTEP * 2.0, 'b'));
-    }
-
-    #[test]
-    fn trailing_spaces_after_wrapping_do_not_add_empty_line() {
-        // 折り返した次の段に空白しかないまま改行しても、空の段を作らない
-        let display_list = ltr(&format!("{}  \nb", "a".repeat(60)), WIDTH);
-        assert_eq!(find(&display_list, 'b'), item(HSTEP, VSTEP * 2.0, 'b'));
-    }
-
-    #[test]
-    fn long_blank_lines_take_no_height() {
-        // 幅 200 (1 行 14 文字) より長い字下げだけの行も、高さを取らない
-        let display_list = ltr(
-            &format!("a\n{}\n{}b", " ".repeat(30), " ".repeat(20)),
-            200.0,
+    fn keeps_font_size_within_limits() {
+        let html = format!(
+            "{}a{}b{}c{}d",
+            "<small>".repeat(20),
+            "</small>".repeat(20),
+            "<big>".repeat(30),
+            "</big>".repeat(30)
         );
-        let b = find(&display_list, 'b');
-        assert_eq!(b.y, VSTEP * 2.0 + PARAGRAPH_GAP);
-        // 行頭の長い空白は、右端まで来たら左端に戻る (20 個なら 14 個目で戻り、b は 7 文字目)
-        assert_eq!(b.x, HSTEP * 7.0);
+        let display_list = lay(&html, WIDTH);
+        let size = |word| find(&display_list, word).font.size;
+        assert_eq!(size("a"), MIN_SIZE);
+        // 範囲に収める前の値で戻すので、閉じタグで元の大きさに戻る
+        assert_eq!(size("b"), 12);
+        assert_eq!(size("c"), MAX_SIZE);
+        assert_eq!(size("d"), 12);
     }
 
     #[test]
-    fn zero_width_characters_take_no_space() {
-        // ☀️ (☀ + U+FE0F) の次の文字は、☀ だけのときと同じ位置
+    fn breaks_lines_at_br_and_end_of_paragraph() {
+        // </p> では行を変えて VSTEP 空ける
+        let display_list = lay("a<br>b</p>c", WIDTH);
+        assert_eq!(find(&display_list, "a").y, LINE1);
+        assert_eq!(find(&display_list, "b").y, LINE2);
+        assert_eq!(find(&display_list, "c").y, LINE2 + 20.0 + VSTEP);
+        // 空の行は作らないので、<br> が続いても 1 回だけ行を変える (本と同じ)
+        assert_eq!(find(&lay("a<br><br/><BR>b", WIDTH), "b").y, LINE2);
+        // 段落の終わりが続くと、そのたびに VSTEP 空ける
+        assert_eq!(find(&lay("a</p></p>b", WIDTH), "b").y, LINE2 + VSTEP * 2.0);
+        // 行の最初に空白は入れない
+        assert_eq!(find(&lay("a<br> b", WIDTH), "b").x, HSTEP);
+    }
+
+    #[test]
+    fn aligns_words_on_common_baseline() {
+        let display_list = lay("a<big>b</big>", WIDTH);
+        let big = find(&display_list, "b").font;
+        // 行でいちばん大きいアセントから、ベースラインを決める
+        let baseline = VSTEP + LEADING * Fixed.metrics(big).ascent;
+        assert_eq!(find(&display_list, "a").y, baseline - 12.0);
         assert_eq!(
-            find(&ltr("☀\u{FE0F}a", WIDTH), 'a'),
-            find(&ltr("☀a", WIDTH), 'a')
-        );
-        // 👨‍👩 (👨 + ゼロ幅接合子 + 👩) は 2 文字分
-        assert_eq!(
-            find(&ltr("👨\u{200D}👩", WIDTH), '👩'),
-            item(HSTEP * 2.0, VSTEP, '👩')
-        );
-        // バイト順マークで始まるファイルでも、最初の文字は左端
-        assert_eq!(find(&ltr("\u{FEFF}a", WIDTH), 'a'), item(HSTEP, VSTEP, 'a'));
-        assert!(is_zero_width(EMOJI_PRESENTATION));
-        assert!(!is_zero_width(' '));
-        assert!(!is_zero_width('😀'));
-    }
-
-    #[test]
-    fn carriage_return_takes_no_space() {
-        // CRLF の改行は、LF だけのときと同じ位置になる
-        let crlf = ltr("ab\r\ncd\r\n\r\ne", WIDTH);
-        let lf = ltr("ab\ncd\n\ne", WIDTH);
-        for c in ['c', 'd', 'e'] {
-            assert_eq!(find(&crlf, c), find(&lf, c));
-        }
-        assert_eq!(
-            find(&ltr("a\rb", WIDTH), 'b'),
-            item(HSTEP * 2.0, VSTEP, 'b')
+            find(&display_list, "b").y,
+            baseline - Fixed.metrics(big).ascent
         );
     }
 
     #[test]
     fn aligns_lines_to_the_right_for_rtl() {
-        let display_list = layout("ab\ncd e  \n", 200.0, Direction::Rtl);
-        // 行の最後の見える文字の中心が、右端から HSTEP (200 - 13 = 187) に来る
-        assert_eq!(find(&display_list, 'a'), item(174.0, VSTEP, 'a'));
-        assert_eq!(find(&display_list, 'b'), item(187.0, VSTEP, 'b'));
-        // 行の中は左から右のまま。行末の空白は寄せる幅に数えない
-        assert_eq!(find(&display_list, 'c'), item(148.0, VSTEP * 2.0, 'c'));
-        assert_eq!(find(&display_list, 'e'), item(187.0, VSTEP * 2.0, 'e'));
-    }
-
-    #[test]
-    fn aligns_wrapped_lines_to_the_right_for_rtl() {
-        // 幅 200 なら 1 行に 14 文字。折り返した行も、それぞれ右に寄せる
-        let display_list = layout(&"a".repeat(15), 200.0, Direction::Rtl);
-        assert_eq!(display_list[13], item(187.0, VSTEP, 'a'));
-        assert_eq!(display_list[0], item(187.0 - HSTEP * 13.0, VSTEP, 'a'));
-        assert_eq!(display_list[14], item(187.0, VSTEP * 2.0, 'a'));
-    }
-
-    #[test]
-    fn never_shifts_left_in_tiny_windows_for_rtl() {
-        // 幅 20 では 1 行 1 文字で、右に寄せる余地がない
-        let display_list = layout("ab", 20.0, Direction::Rtl);
-        assert_eq!(display_list[0], item(HSTEP, VSTEP, 'a'));
-        assert_eq!(display_list[1], item(HSTEP, VSTEP * 2.0, 'b'));
-    }
-
-    #[test]
-    fn allocates_exactly_one_item_per_character() {
-        let display_list = ltr("日本語の\nテキスト", WIDTH);
-        assert_eq!(display_list.len(), 9);
-        assert_eq!(display_list.capacity(), 9);
-        assert!(ltr("", WIDTH).is_empty());
+        let display_list = layout(lex("ab cd<br>e"), &Fixed, 200.0, Direction::Rtl);
+        // 行の右端が、右端から HSTEP (200 - 13 = 187) に来る
+        assert_eq!(find(&display_list, "ab").x, 187.0 - 40.0);
+        assert_eq!(find(&display_list, "cd").x, 187.0 - 16.0);
+        assert_eq!(find(&display_list, "e").x, 187.0 - 8.0);
+        // 極端に狭い画面でも、左にははみ出さない
+        let display_list = layout(lex("abcdef"), &Fixed, 20.0, Direction::Rtl);
+        assert_eq!(find(&display_list, "abcdef").x, HSTEP);
     }
 
     #[test]
     fn relayout_gives_the_same_result_as_layout() {
-        let text = "日本語のテキストと text\n\n  詩の行\r\n".repeat(20);
+        let html = "日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
+            .repeat(20);
         for direction in [Direction::Ltr, Direction::Rtl] {
-            let mut display_list = layout(&text, WIDTH, direction);
-            relayout(&mut display_list, 200.0, direction);
-            assert_eq!(display_list, layout(&text, 200.0, direction));
-            relayout(&mut display_list, WIDTH, direction);
-            assert_eq!(display_list, layout(&text, WIDTH, direction));
+            let mut display_list = layout(lex(&html), &Fixed, WIDTH, direction);
+            for width in [200.0, 50.0, WIDTH] {
+                relayout(&mut display_list, &Fixed, width, direction);
+                let expected = layout(lex(&html), &Fixed, width, direction);
+                assert_eq!(words(&display_list), words(&expected));
+                assert_eq!(display_list.height(), expected.height());
+            }
         }
-        // 幅 200 なら 1 行に 14 文字 (13, 26, ..., 182) なので、280 文字は 20 行
-        let display_list = ltr(&"日本語のテキストと text".repeat(20), 200.0);
-        assert_eq!(display_list.last().map(|item| item.y), Some(VSTEP * 20.0));
     }
 
     #[test]
     fn measures_page_height_with_bottom_margin() {
-        assert_eq!(page_height(&[]), 0.0);
-        let display_list = ltr(&"a".repeat(7), 100.0);
-        // 2 行目の中心 (36) の下に VSTEP の余白
-        assert_eq!(page_height(&display_list), VSTEP * 3.0);
+        assert_eq!(lay("", WIDTH).height(), VSTEP * 2.0);
+        // 1 行 (高さ 20) の下に VSTEP の余白
+        assert_eq!(lay("a", WIDTH).height(), VSTEP + 20.0 + VSTEP);
+        // 最後の段落の終わりの分も空ける
+        assert_eq!(lay("a</p>", WIDTH).height(), VSTEP + 20.0 + VSTEP * 2.0);
+    }
+
+    #[test]
+    fn view_source_keeps_lines() {
+        let display_list = layout(source("<p>a</p>\n<b>b</b>"), &Fixed, WIDTH, Direction::Ltr);
+        let line = |y| {
+            display_list
+                .iter()
+                .filter(|(item, _)| item.y == y)
+                .map(|(_, word)| word)
+                .collect::<String>()
+        };
+        assert_eq!(line(LINE1), "<p>a</p>");
+        assert_eq!(line(LINE2), "<b>b</b>");
+        // ソースの中のタグでは、フォントを変えない
+        assert!(display_list.items().iter().all(|item| item.font == NORMAL));
+    }
+
+    #[test]
+    fn allocates_display_list_once() {
+        let display_list = lay("日本語の <b>text</b> と  (  a)<br>&lt;", WIDTH);
+        assert_eq!(display_list.items.len(), 8);
+        assert_eq!(display_list.items.capacity(), display_list.items.len());
+        // 単語の中の空白をまとめた分 (1 バイト) だけ、文字の領域は多めに確保する
+        assert_eq!(display_list.text.capacity(), display_list.text.len() + 1);
+    }
+
+    #[test]
+    fn keeps_display_items_small() {
+        assert_eq!(size_of::<DisplayItem>(), 16);
+    }
+
+    #[test]
+    fn counts_paragraphs_up_to_limit() {
+        let mut gap = Gap::default().with_space();
+        for _ in 0..100 {
+            gap = gap.with_paragraph();
+        }
+        assert!(gap.space() && gap.line_break());
+        assert_eq!(gap.paragraphs(), Gap::MAX_PARAGRAPHS);
+    }
+
+    #[test]
+    fn extracts_tag_names() {
+        assert_eq!(tag_name("b"), "b");
+        assert_eq!(tag_name("/p"), "/p");
+        assert_eq!(tag_name("br/"), "br");
+        assert_eq!(tag_name("br /"), "br");
+        assert_eq!(tag_name("b class=\"x\""), "b");
+        assert_eq!(tag_name("/"), "/");
+        assert_eq!(tag_name(""), "");
     }
 }

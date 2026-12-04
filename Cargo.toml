@@ -28,6 +28,10 @@ softbuffer = { version = "0.4", default-features = false, features = ["x11", "x1
 # 既定の機能は with-alloc だけ (simd 機能は unsafe を含む simd-adler32 を使うので入れない)
 miniz_oxide = "0.9"
 native-tls = "0.2"
+# 文字列の中で、行を折り返せる位置を探す (第3章。Unicode の改行の規則 UAX #14)。
+# 本は空白で単語に分けるが、空白のない日本語の段落を折り返せるようにするため。
+# 使うのは src/layout.rs だけ。依存なし・unsafe なし、実行ファイルは約 +21 KB
+unicode-linebreak = "0.1"
 
 [lints.rust]
 unsafe_code = "deny"

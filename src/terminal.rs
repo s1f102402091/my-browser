@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Write};
 
 use crate::cache::CacheInfo;
 use crate::datetime;
-use crate::lex::lex;
+use crate::lex::{Token, lex};
 
 /// ページを標準出力に表示する。
 pub fn print_page(body: &str, view_source: bool) -> io::Result<()> {
@@ -24,10 +24,15 @@ pub fn print_page(body: &str, view_source: bool) -> io::Result<()> {
 /// (練習問題 1-5。端末を操作する制御文字だけは置き換える)。
 fn render(body: &str, view_source: bool, out: &mut impl Write) -> io::Result<()> {
     if view_source {
-        write_to_terminal(body, out)
-    } else {
-        write_to_terminal(&lex(body), out)
+        return write_to_terminal(body, out);
     }
+    // タグを除いたテキストだけを、続けて書き出す
+    for token in lex(body) {
+        if let Token::Text(text) = token {
+            write_to_terminal(&text, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// テキストを端末に書き出す。

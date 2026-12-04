@@ -1,17 +1,23 @@
 //! ウィンドウの画素に直接描く、小さなキャンバス (本の tkinter の `Canvas` に相当)。
 //!
-//! 第2章で描くのは文字とスクロールバーなので、画面を塗りつぶすこと、字形を 1 つ描くこと
-//! (色付きの絵文字を含む)、長方形を塗ることだけを用意する。
+//! 描くのは文字とスクロールバーなので、画面を塗りつぶすこと、字形を 1 つ描くこと
+//! (色付きの絵文字と、傾けた斜体を含む)、長方形を塗ることだけを用意する。
 //! 画素の領域はウィンドウ (softbuffer) のものを借りて直接書き込み、別の領域は持たない。
 //! 座標と大きさは、画面の拡大率を掛けた後の、実際の画素で表す。
 
-use ab_glyph::{Font as _, FontRef, Glyph, GlyphId, PxScale, ScaleFont, point};
+use ab_glyph::{
+    Font as _, Glyph, GlyphId, OutlineCurve, OutlinedGlyph, Point, Rect, ScaleFont as _, point,
+};
 
 use crate::font::Face;
 
-/// 描く字形の大きさの上限 (文字の大きさの何倍まで)。ふつうの字形は 1〜2 倍に収まる。
+/// 描く字形の大きさの上限 (文字の大きさ (1 em) の何倍まで)。ふつうの字形は 1〜2 倍に収まる。
 /// 横に長い記号 (U+FDFD など) も描けるよう、余裕を持たせる。
 const MAX_GLYPH_EXTENT: f32 = 8.0;
+
+/// 斜体のフォントがないときに、字形を傾ける割合 (高さ 1 につき右へずらす量)。
+/// FreeType が斜体を作るときと同じ、約 12 度 (tan 12° ≈ 0.2126)。
+const OBLIQUE_SLANT: f32 = 0.2126;
 
 /// 色 (`0x00RRGGBB`。softbuffer の画素と同じ並び)。
 pub const WHITE: u32 = 0x00FF_FFFF;
@@ -42,27 +48,26 @@ impl<'a> Canvas<'a> {
         self.pixels.fill(color);
     }
 
-    /// フォント `face` の字形 `id` を、`(x, y)` を中心にして描く (tkinter の `create_text` の
-    /// 既定の置き方)。
+    /// フォント `face` の字形 `id` を、左端 `x`・ベースライン `baseline` の位置に、1 em が
+    /// `size` ピクセルの大きさで描く。
     ///
-    /// 中心は、字形の送り幅と、フォントの高さ (アセントからディセントまで) の真ん中。
     /// 色付きの字形 (絵文字。練習問題 2-5) は、層ごとに色を付けて下から重ねる。
+    /// 斜体のフォントの代わりに傾けるフォント (`Face::oblique`) は、字形を傾けて描く。
     pub fn draw_glyph(
         &mut self,
         face: &Face<'_>,
         id: GlyphId,
         x: f32,
-        y: f32,
+        baseline: f32,
         size: f32,
         color: u32,
     ) {
-        let scaled = face.font.as_scaled(PxScale::from(size));
-        let left = x - scaled.h_advance(id) / 2.0;
-        // ディセントは負の値なので、高さ (height) はアセントとディセントの差になる
-        let baseline = y - scaled.height() / 2.0 + scaled.ascent();
-        let glyph = id.with_scale_and_position(size, point(left, baseline));
+        let glyph = id.with_scale_and_position(face.scale(size), point(x, baseline));
+        // 上限は 1 em の大きさから決める。ab_glyph の大きさ (`glyph.scale`) はフォントの高さに
+        // 比例するので、それを使うと、高さを極端に大きくした細工されたフォントで上限が効かない
+        let limit = size * MAX_GLYPH_EXTENT;
         let Some(layers) = face.color_layers(id) else {
-            self.draw_outline(&face.font, glyph, color, 1.0);
+            self.draw_outline(face, glyph, limit, color, 1.0);
             return;
         };
         for layer in layers {
@@ -74,21 +79,27 @@ impl<'a> Canvas<'a> {
                 id: layer.glyph,
                 ..glyph.clone()
             };
-            self.draw_outline(&face.font, layer_glyph, rgb, opacity);
+            self.draw_outline(face, layer_glyph, limit, rgb, opacity);
         }
     }
 
-    /// 字形の輪郭を、`color` で `opacity` (0.0〜1.0) の濃さに塗る。
-    fn draw_outline(&mut self, font: &FontRef<'_>, glyph: Glyph, color: u32, opacity: f32) {
-        let size = glyph.scale.y;
+    /// 字形の輪郭を、`color` で `opacity` (0.0〜1.0) の濃さに塗る。幅か高さが `limit` 画素を
+    /// 超える字形は描かない。
+    fn draw_outline(
+        &mut self,
+        face: &Face<'_>,
+        glyph: Glyph,
+        limit: f32,
+        color: u32,
+        opacity: f32,
+    ) {
         // 空白のように輪郭のない文字は、描くものがない
-        let Some(outline) = font.outline_glyph(glyph) else {
+        let Some(outline) = outline_glyph(face, glyph) else {
             return;
         };
         let bounds = outline.px_bounds();
         // 塗るときは字形を囲む長方形の大きさの領域を確保するので、壊れた (または細工された)
         // フォントの巨大な字形で大量のメモリを使わないよう、大きすぎる字形は描かない
-        let limit = size * MAX_GLYPH_EXTENT;
         if bounds.width() > limit || bounds.height() > limit {
             return;
         }
@@ -97,6 +108,7 @@ impl<'a> Canvas<'a> {
             self.blend(left + gx as i32, top + gy as i32, color, coverage * opacity);
         });
     }
+
     /// 左上が `(left, top)`、右下が `(right, bottom)` の長方形を `color` で塗る
     /// (tkinter の `create_rectangle` で、塗りだけにしたもの)。
     ///
@@ -126,6 +138,36 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// 字形の輪郭を、塗れる形にする。`face.oblique` なら、輪郭を傾けてから塗る。
+///
+/// 塗ったあとの画素をずらすと線がにじむので、輪郭の点を動かす (フォントの座標は上が正なので、
+/// ベースラインより上の点ほど右にずらす)。
+fn outline_glyph(face: &Face<'_>, glyph: Glyph) -> Option<OutlinedGlyph> {
+    if !face.oblique {
+        return face.font.outline_glyph(glyph);
+    }
+    let mut outline = face.font.outline(glyph.id)?;
+    let slant = |p: Point| point(p.x + p.y * OBLIQUE_SLANT, p.y);
+    for curve in &mut outline.curves {
+        *curve = match *curve {
+            OutlineCurve::Line(a, b) => OutlineCurve::Line(slant(a), slant(b)),
+            OutlineCurve::Quad(a, b, c) => OutlineCurve::Quad(slant(a), slant(b), slant(c)),
+            OutlineCurve::Cubic(a, b, c, d) => {
+                OutlineCurve::Cubic(slant(a), slant(b), slant(c), slant(d))
+            }
+        };
+    }
+    // 囲む長方形も同じだけずらす (左端は下端の高さ、右端は上端の高さの分だけ動く)。
+    // ab_glyph の長方形は、`min.y` が上端 (フォントの座標の最大)、`max.y` が下端を表す
+    let Rect { min, max } = outline.bounds;
+    outline.bounds = Rect {
+        min: point(min.x + max.y * OBLIQUE_SLANT, min.y),
+        max: point(max.x + min.y * OBLIQUE_SLANT, max.y),
+    };
+    let scale_factor = face.font.as_scaled(glyph.scale).scale_factor();
+    Some(OutlinedGlyph::new(glyph, outline, scale_factor))
+}
+
 /// 座標 `value` を最も近い画素の境目に丸め、0 から `limit` の範囲に収める。
 fn to_pixel(value: f32, limit: usize) -> usize {
     // `as` は範囲の外を端の値に、NaN を 0 にする
@@ -147,6 +189,16 @@ fn mix(background: u32, color: u32, coverage: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::layout::{Font, Style, Weight};
+
+    /// テストで使う本文の大きさの、普通の太さのフォント。
+    #[cfg(windows)]
+    const NORMAL: Font = Font {
+        size: 12,
+        weight: Weight::Normal,
+        style: Style::Roman,
+    };
 
     #[test]
     fn mixes_colors_by_coverage() {
@@ -179,16 +231,52 @@ mod tests {
 
         let fonts = Fonts::load().unwrap();
         let faces = fonts.faces();
-        let (face, id) = find_glyph(&faces, '😀', false).unwrap();
+        let (face, id) = find_glyph(faces.get(NORMAL), '😀', false).unwrap();
         let mut pixels = vec![WHITE; 40 * 40];
         let mut canvas = Canvas::new(&mut pixels, 40, 40);
-        canvas.draw_glyph(face, id, 20.0, 20.0, 32.0, BLACK);
+        canvas.draw_glyph(face, id, 2.0, 32.0, 32.0, BLACK);
         // 文字の色 (黒) だけでなく、顔の黄色 (赤と緑が強く、青が弱い色) が塗られている
         let yellow = |pixel: &u32| {
             let (red, green, blue) = ((pixel >> 16) & 0xFF, (pixel >> 8) & 0xFF, pixel & 0xFF);
             red > 200 && green > 150 && blue < 100
         };
         assert!(pixels.iter().any(yellow));
+    }
+
+    /// 字形 `c` を描いて、濃く塗られた画素の横の位置の平均を、字形の上の部分と下の部分で返す。
+    #[cfg(windows)]
+    fn stroke_positions(oblique: bool, c: char) -> (f32, f32) {
+        use crate::font::{Fonts, find_glyph};
+
+        let fonts = Fonts::load().unwrap();
+        let faces = fonts.faces();
+        let (face, id) = find_glyph(faces.get(NORMAL), c, false).unwrap();
+        let face = face.clone_with_oblique(oblique);
+        const SIZE: usize = 60;
+        let mut pixels = vec![WHITE; SIZE * SIZE];
+        let mut canvas = Canvas::new(&mut pixels, SIZE, SIZE);
+        canvas.draw_glyph(&face, id, 20.0, 50.0, 40.0, BLACK);
+        let mean_x = |rows: std::ops::Range<usize>| {
+            let xs: Vec<f32> = rows
+                .flat_map(|y| (0..SIZE).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixels[y * SIZE + x] < 0x0080_8080)
+                .map(|(x, _)| x as f32)
+                .collect();
+            xs.iter().sum::<f32>() / xs.len() as f32
+        };
+        // 字形は、ベースライン (50) から上におよそ 30 画素の範囲にある
+        (mean_x(20..30), mean_x(40..50))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slants_glyphs_for_oblique() {
+        // 傾けると、上の部分が下の部分より右にずれる。上と下の部分の中心は 20 画素離れているので、
+        // 約 12 度の傾きなら、傾けないときより 4 画素ほど右にずれる
+        let (top, bottom) = stroke_positions(false, 'l');
+        let (slanted_top, slanted_bottom) = stroke_positions(true, 'l');
+        let shift = (slanted_top - slanted_bottom) - (top - bottom);
+        assert!((3.0..6.0).contains(&shift), "{shift}");
     }
 
     #[test]
