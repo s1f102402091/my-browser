@@ -11,6 +11,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use ab_glyph::GlyphId;
 use softbuffer::{Context, SoftBufferError, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -22,8 +23,11 @@ use winit::window::{Window, WindowId};
 
 use crate::canvas::{BLACK, BLUE, Canvas, WHITE};
 use crate::client::Client;
-use crate::font::{Font, FontError};
-use crate::layout::{Direction, DisplayItem, HEIGHT, VSTEP, WIDTH, layout, page_height, relayout};
+use crate::font::{FontError, Fonts, find_glyph};
+use crate::layout::{
+    Direction, DisplayItem, EMOJI_PRESENTATION, HEIGHT, VSTEP, WIDTH, is_zero_width, layout,
+    page_height, relayout,
+};
 use crate::lex::lex;
 use crate::url::{RequestError, Url};
 
@@ -51,7 +55,7 @@ type SharedWindow = Rc<Window>;
 /// ブラウザ。ページの読み込みに使う接続とキャッシュ (`Client`) も持つ。
 pub struct Browser {
     client: Client,
-    font: Font,
+    fonts: Fonts,
     /// 描画の一覧 (本の `self.display_list`)。描くたび (スクロールのたび) に使い、ウィンドウの幅が
     /// 変わったら、この中の文字を並べ直す。読み込んだページの本文より長く持つので、
     /// 借用ではなく所有する。
@@ -79,7 +83,7 @@ impl Browser {
     pub fn new(direction: Direction) -> Result<Self, BrowserError> {
         Ok(Self {
             client: Client::default(),
-            font: Font::load()?,
+            fonts: Fonts::load()?,
             display_list: Vec::new(),
             layout_width: WIDTH,
             direction,
@@ -162,15 +166,25 @@ impl Browser {
         {
             let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
             canvas.clear(WHITE);
-            let face = self.font.face();
-            for item in &self.display_list {
-                // 画面の外の文字は描かない (本の「描画を速くする」)
-                if !on_screen(item.y, self.scroll, view_height) {
+            let faces = self.fonts.faces();
+            for (i, item) in self.display_list.iter().enumerate() {
+                // 画面の外の文字は描かない (本の「描画を速くする」)。改行などの制御文字や、
+                // 異体字セレクタなど幅のない文字も描かない (「該当する文字なし」の四角になるため)
+                if !on_screen(item.y, self.scroll, view_height)
+                    || item.c.is_control()
+                    || is_zero_width(item.c)
+                {
                     continue;
                 }
-                canvas.draw_char(
-                    &face,
-                    item.c,
+                // U+FE0F (絵文字として表示) が続く文字は、絵文字のフォントを先に探す (練習問題 2-5)
+                let next = self.display_list.get(i + 1).map(|next| next.c);
+                let emoji = next == Some(EMOJI_PRESENTATION);
+                // どのフォントにもなければ、本文のフォントの「該当する文字なし」の四角を描く
+                let (face, id) =
+                    find_glyph(&faces, item.c, emoji).unwrap_or((&faces[0], GlyphId(0)));
+                canvas.draw_glyph(
+                    face,
+                    id,
                     item.x * scale,
                     (item.y - self.scroll) * scale,
                     FONT_SIZE * scale,
