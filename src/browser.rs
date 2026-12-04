@@ -1,6 +1,6 @@
 //! ブラウザのウィンドウ (本の `Browser` クラス)。
 //!
-//! ウィンドウを開き、ページを読み込んで文字を並べ、描き、キーやマウスホイールでスクロールする。
+//! ウィンドウを開き、ページを読み込んで単語を並べ、描き、キーやマウスホイールでスクロールする。
 //! ウィンドウの大きさを変えると、その幅に合わせて並べ直す。
 //! ウィンドウとイベントは winit、ウィンドウへの画素の書き込みは softbuffer に任せる
 //! (本の tkinter に相当)。これらのクレートを使うのはこのファイルだけ。
@@ -11,7 +11,6 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ab_glyph::GlyphId;
 use softbuffer::{Context, SoftBufferError, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -23,12 +22,11 @@ use winit::window::{Window, WindowId};
 
 use crate::canvas::{BLACK, BLUE, Canvas, WHITE};
 use crate::client::Client;
-use crate::font::{FontError, Fonts, find_glyph};
+use crate::font::{FontError, Fonts};
 use crate::layout::{
-    Direction, DisplayItem, EMOJI_PRESENTATION, HEIGHT, VSTEP, WIDTH, is_zero_width, layout,
-    page_height, relayout,
+    Direction, DisplayList, HEIGHT, HSTEP, Measure, VSTEP, WIDTH, layout, relayout,
 };
-use crate::lex::lex;
+use crate::lex::{lex, source};
 use crate::url::{RequestError, Url};
 
 /// ↓↑キーを 1 回押したときにスクロールする量 (本の `SCROLL_STEP`)。
@@ -37,17 +35,13 @@ const SCROLL_STEP: f32 = 100.0;
 
 /// スクロールバーの幅 (論理ピクセル)。
 ///
-/// 文字は、中心が右端から `HSTEP` (13) より内側に並ぶ。ふつうの文字は全角でも幅が `FONT_SIZE` (12)
-/// 以下なので、右端から 7 ピクセルより内側に収まる。この幅なら、折り返しを変えなくても
-/// ふつうの文字にはかからない (幅が 12 を超える特殊な記号は、隣の文字とも重なる)。
+/// 単語は、右端から `HSTEP` (13) より内側で折り返すので、折り返しを変えなくても単語にはかからない
+/// (1 語で行の幅を超える長い単語は、はみ出した部分にかかる)。
 const SCROLLBAR_WIDTH: f32 = 7.0;
+const _: () = assert!(SCROLLBAR_WIDTH < HSTEP);
 
 /// スクロールバーのつまみの最小の長さ (論理ピクセル)。長いページでも見失わないようにする。
 const SCROLLBAR_MIN_LENGTH: f32 = 20.0;
-
-/// 文字の大きさ (論理ピクセル)。本で使う tkinter の既定のフォント (Windows では 9 ポイント、
-/// 約 12 ピクセル) に合わせる。日本語の文字も、横の間隔 `HSTEP` (13) に収まる。
-const FONT_SIZE: f32 = 12.0;
 
 /// ウィンドウ。softbuffer の描画先と共有するので `Rc` で持つ。
 type SharedWindow = Rc<Window>;
@@ -57,9 +51,8 @@ pub struct Browser {
     client: Client,
     fonts: Fonts,
     /// 描画の一覧 (本の `self.display_list`)。描くたび (スクロールのたび) に使い、ウィンドウの幅が
-    /// 変わったら、この中の文字を並べ直す。読み込んだページの本文より長く持つので、
-    /// 借用ではなく所有する。
-    display_list: Vec<DisplayItem>,
+    /// 変わったら、この中の単語を並べ直す。
+    display_list: DisplayList,
     /// `display_list` を並べたときの幅 (論理ピクセル)。
     layout_width: f32,
     /// 行をどちらに寄せるか (練習問題 2-7。コマンドラインの `--rtl`)。
@@ -84,7 +77,7 @@ impl Browser {
         Ok(Self {
             client: Client::default(),
             fonts: Fonts::load()?,
-            display_list: Vec::new(),
+            display_list: DisplayList::default(),
             layout_width: WIDTH,
             direction,
             scroll: 0.0,
@@ -96,15 +89,17 @@ impl Browser {
         })
     }
 
-    /// ページを読み込み、文字を並べる (本の `Browser.load`)。
+    /// ページを読み込み、単語を並べる (本の `Browser.load`)。
     pub fn load(&mut self, url: &Url) -> Result<(), RequestError> {
         let page = url.request(&mut self.client)?;
+        let faces = self.fonts.faces();
+        let (width, direction) = (self.layout_width, self.direction);
         // view-source: なら、HTML をタグも含めてそのまま並べる (練習問題 1-5)。
-        // 並べ直すときは描画の一覧の文字を使うので、並べる前のテキストは持ち続けない
+        // 並べ直すときは描画の一覧の単語を使うので、トークンや本文は持ち続けない
         self.display_list = if url.is_view_source() {
-            layout(&page.body, self.layout_width, self.direction)
+            layout(source(&page.body), &faces, width, direction)
         } else {
-            layout(&lex(&page.body), self.layout_width, self.direction)
+            layout(lex(&page.body), &faces, width, direction)
         };
         self.scroll = 0.0;
         Ok(())
@@ -167,32 +162,35 @@ impl Browser {
             let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
             canvas.clear(WHITE);
             let faces = self.fonts.faces();
-            for (i, item) in self.display_list.iter().enumerate() {
-                // 画面の外の文字は描かない (本の「描画を速くする」)。改行などの制御文字や、
-                // 異体字セレクタなど幅のない文字も描かない (「該当する文字なし」の四角になるため)
-                if !on_screen(item.y, self.scroll, view_height)
-                    || item.c.is_control()
-                    || is_zero_width(item.c)
-                {
+            for (item, word) in self.display_list.iter() {
+                // 画面の外の単語は描かない (本の「描画を速くする」)。画面より下の単語は、
+                // フォントの高さを求めるまでもなく分かるので、先に飛ばす
+                if item.y > self.scroll + view_height {
                     continue;
                 }
-                // U+FE0F (絵文字として表示) が続く文字は、絵文字のフォントを先に探す (練習問題 2-5)
-                let next = self.display_list.get(i + 1).map(|next| next.c);
-                let emoji = next == Some(EMOJI_PRESENTATION);
-                // どのフォントにもなければ、本文のフォントの「該当する文字なし」の四角を描く
-                let (face, id) =
-                    find_glyph(&faces, item.c, emoji).unwrap_or((&faces[0], GlyphId(0)));
-                canvas.draw_glyph(
-                    face,
-                    id,
-                    item.x * scale,
-                    (item.y - self.scroll) * scale,
-                    FONT_SIZE * scale,
-                    BLACK,
-                );
+                let metrics = faces.metrics(item.font);
+                if !on_screen(
+                    item.y,
+                    metrics.ascent + metrics.descent,
+                    self.scroll,
+                    view_height,
+                ) {
+                    continue;
+                }
+                let baseline = item.y - self.scroll + metrics.ascent;
+                for (face, id, x) in faces.glyphs(word, item.font) {
+                    canvas.draw_glyph(
+                        face,
+                        id,
+                        (item.x + x) * scale,
+                        baseline * scale,
+                        item.font.pixels() * scale,
+                        BLACK,
+                    );
+                }
             }
             // スクロールバーは文字の上に描く (練習問題 2-4)
-            let page_height = page_height(&self.display_list);
+            let page_height = self.display_list.height();
             if let Some((top, length)) = scrollbar(self.scroll, page_height, view_height) {
                 canvas.fill_rect(
                     (view_width - SCROLLBAR_WIDTH) * scale,
@@ -229,11 +227,16 @@ impl Browser {
             return;
         };
         if width != self.layout_width {
-            self.scroll =
-                relayout_keeping_top(&mut self.display_list, width, self.direction, self.scroll);
+            self.scroll = relayout_keeping_top(
+                &mut self.display_list,
+                &self.fonts.faces(),
+                width,
+                self.direction,
+                self.scroll,
+            );
             self.layout_width = width;
         }
-        self.scroll = clamp_scroll(self.scroll, page_height(&self.display_list), height);
+        self.scroll = clamp_scroll(self.scroll, self.display_list.height(), height);
     }
 
     /// キーに応じてスクロールする (本の `Browser.scrolldown` と、練習問題 2-2 の ↑キー)。
@@ -263,7 +266,7 @@ impl Browser {
         let Some((_, view_height)) = self.view_size() else {
             return;
         };
-        let scroll = clamp_scroll(scroll, page_height(&self.display_list), view_height);
+        let scroll = clamp_scroll(scroll, self.display_list.height(), view_height);
         if scroll != self.scroll {
             self.scroll = scroll;
             self.request_redraw();
@@ -330,9 +333,12 @@ impl ApplicationHandler for Browser {
     }
 }
 
-/// 高さ `VSTEP` の行が、スクロール位置 `scroll` から高さ `view_height` の画面に入るか。
-fn on_screen(y: f32, scroll: f32, view_height: f32) -> bool {
-    y <= scroll + view_height && y + VSTEP >= scroll
+/// 上端が `y`、高さ `height` の単語が、スクロール位置 `scroll` から高さ `view_height` の画面に入るか。
+///
+/// 本は高さを `VSTEP` とみなすが、第3章からは文字の大きさが単語ごとに違うので、フォントの
+/// アセントとディセントから求めた高さを使う。
+fn on_screen(y: f32, height: f32, scroll: f32, view_height: f32) -> bool {
+    y <= scroll + view_height && y + height >= scroll
 }
 
 /// スクロール量を、ページの上端から下端までの範囲に収める (練習問題 2-2、2-4)。
@@ -387,22 +393,25 @@ fn page_step(view_height: f32) -> f32 {
 
 /// 描画の一覧を幅 `width` で並べ直し、新しいスクロール量を返す (練習問題 2-3)。
 ///
-/// 並べ直す前に画面のいちばん上に見えていた文字 (中心が画面の上端と同じか下にある最初の文字) を
-/// 覚えておき、並べ直したあとも、その文字が画面の同じ高さに見えるようにする。
-/// 並べ直しても項目の順は変わらないので、その文字は一覧の同じ位置にある。
+/// 並べ直す前に画面のいちばん上に見えていた単語 (上端が画面の上端と同じか下にある最初の単語) を
+/// 覚えておき、並べ直したあとも、その単語が画面の同じ高さに見えるようにする。
+/// 並べ直しても項目の順は変わらないので、その単語は一覧の同じ位置にある。
 fn relayout_keeping_top(
-    display_list: &mut [DisplayItem],
+    display_list: &mut DisplayList,
+    measure: &impl Measure,
     width: f32,
     direction: Direction,
     scroll: f32,
 ) -> f32 {
-    // 一覧は上の行から順に並んでいるので、二分探索で探せる
-    let index = display_list.partition_point(|item| item.y < scroll);
-    let offset = display_list.get(index).map(|item| item.y - scroll);
-    relayout(display_list, width, direction);
-    match (offset, display_list.get(index)) {
+    // 一覧は上の行から順に並んでいるので、二分探索で探せる (同じ行の中では、大きな文字の単語ほど
+    // 上端が上にあるので、見つかるのは画面の上端に近い行の単語のどれか)
+    let items = display_list.items();
+    let index = items.partition_point(|item| item.y < scroll);
+    let offset = items.get(index).map(|item| item.y - scroll);
+    relayout(display_list, measure, width, direction);
+    match (offset, display_list.items().get(index)) {
         (Some(offset), Some(item)) => item.y - offset,
-        // 画面より下に文字がない (空のページなど) なら、そのまま
+        // 画面より下に単語がない (空のページなど) なら、そのまま
         _ => scroll,
     }
 }
@@ -485,15 +494,16 @@ impl From<SoftBufferError> for BrowserError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Font, Metrics};
 
     #[test]
-    fn draws_only_lines_on_screen() {
-        // 画面の高さ 600、スクロール 100 なら、y が 82 (= 100 - VSTEP) から 700 までの行を描く
-        assert!(on_screen(100.0, 100.0, 600.0));
-        assert!(on_screen(700.0, 100.0, 600.0));
-        assert!(!on_screen(700.1, 100.0, 600.0));
-        assert!(on_screen(82.0, 100.0, 600.0));
-        assert!(!on_screen(81.9, 100.0, 600.0));
+    fn draws_only_words_on_screen() {
+        // 画面の高さ 600、スクロール 100 なら、高さ 20 の単語は、上端が 80 から 700 までのものを描く
+        assert!(on_screen(100.0, 20.0, 100.0, 600.0));
+        assert!(on_screen(700.0, 20.0, 100.0, 600.0));
+        assert!(!on_screen(700.1, 20.0, 100.0, 600.0));
+        assert!(on_screen(80.0, 20.0, 100.0, 600.0));
+        assert!(!on_screen(79.9, 20.0, 100.0, 600.0));
     }
 
     #[test]
@@ -573,26 +583,43 @@ mod tests {
         assert_eq!(scrollbar(0.0, 600.0, 10.0), Some((0.0, 10.0)));
     }
 
-    #[test]
-    fn keeps_top_character_in_place_when_relayout() {
-        let mut display_list = layout(&"a".repeat(1000), WIDTH, Direction::Ltr);
-        // 幅 800 では 1 行 60 文字。中心が 180 の 10 行目 (540 文字目から) が、上端から 5 の位置に見える
-        let scroll = VSTEP * 10.0 - 5.0;
-        let top = display_list.partition_point(|item| item.y < scroll);
-        assert_eq!(top, 540);
-        assert_eq!(display_list[top].y - scroll, 5.0);
+    /// テスト用の測り方。どの文字も幅 8、アセント 12、ディセント 4 (行の高さ 20)。
+    struct Fixed;
 
-        // 幅を狭めて並べ直しても、540 文字目は上端から 5 の位置に見える
-        let scroll = relayout_keeping_top(&mut display_list, 400.0, Direction::Ltr, scroll);
-        assert_eq!(display_list[top].y - scroll, 5.0);
-        // 幅 400 では 1 行 29 文字なので、540 文字目は 19 行目 (中心 342) に移っている
-        assert_eq!(display_list[top].y, VSTEP * 19.0);
+    impl Measure for Fixed {
+        fn measure(&self, text: &str, _: Font) -> f32 {
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn metrics(&self, _: Font) -> Metrics {
+            Metrics {
+                ascent: 12.0,
+                descent: 4.0,
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_top_word_in_place_when_relayout() {
+        let mut display_list = layout(lex(&"word ".repeat(1000)), &Fixed, WIDTH, Direction::Ltr);
+        // 500 語目の行の上端が、画面の上端から 5 の位置に見えるようにスクロールしておく
+        let scroll = display_list.items()[500].y - 5.0;
+        let top = display_list.items().partition_point(|item| item.y < scroll);
+        assert_eq!(display_list.items()[top].y - scroll, 5.0);
+        let before = display_list.items()[top].y;
+
+        // 幅を狭めて並べ直しても、その行の最初の単語は上端から 5 の位置に見える
+        let scroll = relayout_keeping_top(&mut display_list, &Fixed, 400.0, Direction::Ltr, scroll);
+        assert_eq!(display_list.items()[top].y - scroll, 5.0);
+        // 幅 400 では 1 行の単語が減るので、その単語は下の行に移っている
+        assert!(display_list.items()[top].y > before);
     }
 
     #[test]
     fn keeps_scroll_when_nothing_below() {
+        let mut display_list = DisplayList::default();
         assert_eq!(
-            relayout_keeping_top(&mut [], 400.0, Direction::Ltr, 30.0),
+            relayout_keeping_top(&mut display_list, &Fixed, 400.0, Direction::Ltr, 30.0),
             30.0
         );
     }

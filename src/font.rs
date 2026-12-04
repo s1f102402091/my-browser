@@ -1,4 +1,4 @@
-//! 文字を描くためのフォントを、OS のフォントから探して読み込む。
+//! 文字を描くためのフォントを、OS のフォントから探して読み込む。文字の幅と高さも、ここで測る。
 //!
 //! フォントのファイルは大きい (Yu Gothic は 13 MB ほど) ので、読み込まずにメモリに割り当てる
 //! (メモリマップ)。読み込むとその分がまるごとこのプロセスのメモリになるが、割り当てれば
@@ -7,6 +7,8 @@
 //!
 //! 本文のフォントにない文字 (絵文字・簡体字・ヘブライ文字など) は、ほかのフォントで探す
 //! (フォールバック。練習問題 2-5)。絵文字のフォントの色 (COLR 表の v0 の部分と CPAL 表) も読む。
+//! 太字と斜体 (第3章) は、同じファミリーの太字・斜体のフォントを使う。斜体のフォントがない
+//! ファミリー (HackGen や Yu Gothic など、日本語のフォントの多く) は、字形を傾けて描く。
 //!
 //! フォントのファイルは、ユーザーが自分で入れたもの (書き換えられうるもの) もあるので、
 //! 中身を信用しない。字形を読むのは `unsafe` を禁止した ttf-parser (ab_glyph の中) で、
@@ -18,9 +20,10 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 
-use ab_glyph::{Font as _, FontRef, GlyphId};
+use ab_glyph::{Font as _, FontRef, GlyphId, PxScale, ScaleFont as _};
 use memmap2::Mmap;
 
+use crate::layout::{Font, Measure, Metrics, Style, Weight};
 use crate::terminal::for_terminal;
 
 /// 本文のフォントの候補 (先にあるものほど優先する)。
@@ -50,47 +53,196 @@ const FALLBACK_FAMILIES: [&str; 6] = [
     "Segoe UI Symbol",
 ];
 
+/// 太さと傾きの組。`Fonts` と `Faces` は、この順にフォントの一覧を持つ。
+const VARIANTS: [(Weight, Style); 4] = [
+    (Weight::Normal, Style::Roman),
+    (Weight::Bold, Style::Roman),
+    (Weight::Normal, Style::Italic),
+    (Weight::Bold, Style::Italic),
+];
+
+/// 太さと傾きの組が、`VARIANTS` の何番目か。
+fn variant(weight: Weight, style: Style) -> usize {
+    usize::from(weight == Weight::Bold) + 2 * usize::from(style == Style::Italic)
+}
+
 /// 1 つの色付きの字形で描く層の数の上限。Segoe UI Emoji の絵文字は多くても 120 層。
 const MAX_COLOR_LAYERS: usize = 512;
 
-/// 文字を描くフォントの一覧。最初のものが本文のフォントで、残りはフォールバック。
+/// 前の文字を絵文字として表示する印 (異体字セレクタ 16、U+FE0F)。例: ☀️ は ☀ と U+FE0F。
+const EMOJI_PRESENTATION: char = '\u{FE0F}';
+
+/// 文字を描くフォント。太さと傾きの組ごとに、本文のフォントとフォールバックの一覧を持つ。
 pub struct Fonts {
-    list: Vec<Font>,
+    /// 読み込んだフォントのファイル。同じファイルは 1 回だけ読み込む。
+    files: Vec<FontFile>,
+    /// 太さと傾きの組 (`VARIANTS` の順) ごとに使うフォント。最初が本文のフォント。
+    variants: [Vec<FaceSource>; 4],
+}
+
+/// 太さと傾きの組の一覧で使う、1 つのフォント。
+#[derive(Debug, Clone, Copy)]
+struct FaceSource {
+    /// `Fonts::files` の何番目か。
+    file: usize,
+    /// 斜体のフォントがないので、字形を傾けて描く。
+    oblique: bool,
 }
 
 impl Fonts {
-    /// 本文のフォントと、フォールバックのフォントを読み込む。
+    /// 本文のフォントと、フォールバックのフォントを、太さと傾きの組ごとに読み込む。
     ///
-    /// 本文のフォントは、候補を順に試して最初に読めたものを使う (候補のファイルが壊れていても、
-    /// 次の候補で動けるように)。フォールバックは、読めたものだけを使う。
+    /// 本文のフォントは、候補を順に試して、普通の太さのフォントが最初に読めたファミリーを使う
+    /// (候補のファイルが壊れていても、次の候補で動けるように)。フォールバックは、読めたものだけを使う。
     pub fn load() -> Result<Self, FontError> {
         let mut database = fontdb::Database::new();
         database.load_system_fonts();
-        let mut primary = None;
+        let mut loader = Loader {
+            database: &database,
+            fonts: Self {
+                files: Vec::new(),
+                variants: Default::default(),
+            },
+        };
         for family in &FAMILIES {
-            if let Ok(font) = Font::find(&database, family).inspect_err(warn) {
-                primary = Some(font);
-                break;
+            match loader.add_family(family, false) {
+                Ok(()) => break,
+                Err(err) => warn(&err),
             }
         }
-        let mut list = vec![primary.ok_or(FontError::NotFound)?];
+        if loader.fonts.variants[0].is_empty() {
+            return Err(FontError::NotFound);
+        }
         for name in FALLBACK_FAMILIES {
-            let Some(font) = Font::find(&database, &fontdb::Family::Name(name))
-                .inspect_err(warn)
-                .ok()
-            else {
-                continue;
-            };
-            if font.usable_as_fallback() && !list.iter().any(|known| known.id == font.id) {
-                list.push(font);
+            if let Err(err) = loader.add_family(&fontdb::Family::Name(name), true) {
+                warn(&err);
             }
         }
-        Ok(Self { list })
+        Ok(loader.fonts)
     }
 
-    /// 描くときに使うフォントの一覧。フォントのデータを借用するだけで、コピーはしない。
-    pub fn faces(&self) -> Vec<Face<'_>> {
-        self.list.iter().map(Font::face).collect()
+    /// 描くときと測るときに使うフォント。フォントのデータを借用するだけで、コピーはしない。
+    pub fn faces(&self) -> Faces<'_> {
+        Faces {
+            variants: self.variants.each_ref().map(|sources| {
+                sources
+                    .iter()
+                    .map(|source| self.files[source.file].face(source.oblique))
+                    .collect()
+            }),
+        }
+    }
+}
+
+/// フォントを読み込む途中の状態。OS のフォントの一覧 (`database`) は、読み込み終えたら捨てる。
+struct Loader<'d> {
+    database: &'d fontdb::Database,
+    fonts: Fonts,
+}
+
+impl Loader<'_> {
+    /// ファミリー `family` のフォントを、太さと傾きの組ごとに読み込んで、一覧の最後に足す。
+    ///
+    /// 普通の太さのフォントが見つからない、または読めなければ `Err`。太字や斜体のフォントが
+    /// ない、または読めなければ、普通の太さのフォントで代える (斜体は傾けて描く)。
+    /// `fallback` なら、描けないフォント (`FontFile::usable_as_fallback`) と、もう一覧にある
+    /// フォントは足さない。
+    fn add_family(&mut self, family: &fontdb::Family<'_>, fallback: bool) -> Result<(), FontError> {
+        let regular_id = self
+            .query(family, Weight::Normal, Style::Roman)
+            .ok_or(FontError::NotFound)?;
+        let files = &self.fonts.files;
+        if self.fonts.variants[0]
+            .iter()
+            .any(|source| files[source.file].id == regular_id)
+        {
+            return Ok(());
+        }
+        let Some(regular) = self.open(regular_id, fallback)? else {
+            return Ok(());
+        };
+        // 傾けないフォント (普通の太さと太字)。`VARIANTS` は傾けない組が先なので、斜体の組を
+        // 読むときには決まっている
+        let mut roman = [regular; 2];
+        for (i, &(weight, style)) in VARIANTS.iter().enumerate() {
+            let file = match self.query(family, weight, style) {
+                Some(id) if id != regular_id => match self.open(id, fallback) {
+                    Ok(file) => file.unwrap_or(regular),
+                    Err(err) => {
+                        warn(&err);
+                        regular
+                    }
+                },
+                _ => regular,
+            };
+            let weight = usize::from(weight == Weight::Bold);
+            if style == Style::Roman {
+                roman[weight] = file;
+            }
+            let base = roman[weight];
+            let has_italic = style == Style::Italic && file != base && self.is_italic(file);
+            let sources = &mut self.fonts.variants[i];
+            if style == Style::Roman || has_italic {
+                sources.push(FaceSource {
+                    file,
+                    oblique: false,
+                });
+            }
+            // 斜体のフォントがなければ、傾けないフォントを傾けて描く。斜体のフォントがあっても、
+            // そこにない文字 (Segoe UI の斜体には、ヘブライ文字やアラビア文字がない) は、
+            // 同じファミリーの傾けないフォントを傾けて描く
+            if style == Style::Italic {
+                sources.push(FaceSource {
+                    file: base,
+                    oblique: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// ファミリー `family` の中で、太さと傾きがいちばん近いフォント (CSS のフォントの選び方)。
+    /// 太字や斜体のフォントがなければ、普通の太さや傾けないフォントを返す。
+    fn query(
+        &self,
+        family: &fontdb::Family<'_>,
+        weight: Weight,
+        style: Style,
+    ) -> Option<fontdb::ID> {
+        self.database.query(&fontdb::Query {
+            families: std::slice::from_ref(family),
+            weight: match weight {
+                Weight::Normal => fontdb::Weight::NORMAL,
+                Weight::Bold => fontdb::Weight::BOLD,
+            },
+            style: match style {
+                Style::Roman => fontdb::Style::Normal,
+                Style::Italic => fontdb::Style::Italic,
+            },
+            ..fontdb::Query::default()
+        })
+    }
+
+    /// `Fonts::files` の `file` 番目が、斜体 (または斜めの) フォントか。
+    fn is_italic(&self, file: usize) -> bool {
+        self.database
+            .face(self.fonts.files[file].id)
+            .is_some_and(|face| face.style != fontdb::Style::Normal)
+    }
+
+    /// フォント `id` を読み込み、`Fonts::files` の何番目かを返す。読み込み済みなら、それを使う。
+    /// `fallback` で、描けないフォントなら `None`。
+    fn open(&mut self, id: fontdb::ID, fallback: bool) -> Result<Option<usize>, FontError> {
+        let files = &mut self.fonts.files;
+        if let Some(i) = files.iter().position(|file| file.id == id) {
+            return Ok(Some(i));
+        }
+        let file = FontFile::open(self.database, id)?;
+        if fallback && !file.usable_as_fallback() {
+            return Ok(None);
+        }
+        files.push(file);
+        Ok(Some(files.len() - 1))
     }
 }
 
@@ -105,10 +257,73 @@ fn warn(err: &FontError) {
     }
 }
 
+/// 描くときと測るときに使うフォント。太さと傾きの組ごとに、本文のフォントとフォールバックの一覧。
+pub struct Faces<'a> {
+    variants: [Vec<Face<'a>>; 4],
+}
+
+impl<'a> Faces<'a> {
+    /// `font` の太さと傾きで使うフォントの一覧。最初が本文のフォント。
+    pub fn get(&self, font: Font) -> &[Face<'a>] {
+        &self.variants[variant(font.weight, font.style)]
+    }
+
+    /// `text` を `font` で描く字形を、左から順に返す。フォントと字形と、左端からの位置 (論理ピクセル)。
+    ///
+    /// 改行などの制御文字と、異体字セレクタなど幅のない文字は描かない (「該当する文字なし」の
+    /// 四角になるため)。どのフォントにもない文字は、本文のフォントの「該当する文字なし」の四角を描く。
+    pub fn glyphs<'b>(
+        &'b self,
+        text: &'b str,
+        font: Font,
+    ) -> impl Iterator<Item = (&'b Face<'a>, GlyphId, f32)> + 'b {
+        let faces = self.get(font);
+        let pixels = font.pixels();
+        let mut chars = text.chars().peekable();
+        let mut x = 0.0;
+        std::iter::from_fn(move || {
+            loop {
+                let c = chars.next()?;
+                if c.is_control() || is_zero_width(c) {
+                    continue;
+                }
+                // U+FE0F (絵文字として表示) が続く文字は、絵文字のフォントを先に探す (練習問題 2-5)
+                let emoji = chars.peek() == Some(&EMOJI_PRESENTATION);
+                let (face, id) = find_glyph(faces, c, emoji).unwrap_or((&faces[0], GlyphId(0)));
+                let at = x;
+                x += face.advance(id, pixels);
+                return Some((face, id, at));
+            }
+        })
+    }
+}
+
+impl Measure for Faces<'_> {
+    /// 字形の送り幅を足したもの。字詰め (カーニング) やリガチャは扱わない (#13)。
+    fn measure(&self, text: &str, font: Font) -> f32 {
+        self.glyphs(text, font)
+            .last()
+            .map_or(0.0, |(face, id, x)| x + face.advance(id, font.pixels()))
+    }
+
+    /// 本文のフォントのアセントとディセント (フォールバックのフォントの文字も、本文のフォントの
+    /// ベースラインにそろえて描く)。
+    fn metrics(&self, font: Font) -> Metrics {
+        let face = &self.get(font)[0];
+        let scaled = face.font.as_scaled(face.scale(font.pixels()));
+        Metrics {
+            ascent: scaled.ascent(),
+            descent: -scaled.descent(),
+        }
+    }
+}
+
 /// 描くときに使うフォント。字形と、あれば色の情報。
 pub struct Face<'a> {
     pub font: FontRef<'a>,
     color: Option<ColorTable<'a>>,
+    /// 斜体のフォントがないので、字形を傾けて描く。
+    pub oblique: bool,
 }
 
 impl Face<'_> {
@@ -117,9 +332,37 @@ impl Face<'_> {
         self.color.as_ref()?.layers(id)
     }
 
+    /// 1 em が `pixels` ピクセルになる大きさ。
+    ///
+    /// ab_glyph の大きさ (`PxScale`) は 1 em ではなく、アセントからディセントまでの高さで表すので、
+    /// フォントごとに直す (フォールバックのフォントの文字も、本文と同じ大きさにそろう)。
+    pub fn scale(&self, pixels: f32) -> PxScale {
+        let units_per_em = self
+            .font
+            .units_per_em()
+            .expect("読み込むときに 1 em の大きさを確かめたフォント");
+        PxScale::from(pixels * self.font.height_unscaled() / units_per_em)
+    }
+
+    /// 字形 `id` の送り幅 (1 em が `pixels` ピクセルのとき)。
+    fn advance(&self, id: GlyphId, pixels: f32) -> f32 {
+        self.font.as_scaled(self.scale(pixels)).h_advance(id)
+    }
+
     /// 色の情報を持つか (絵文字のフォントか)。
     fn has_colors(&self) -> bool {
         self.color.is_some()
+    }
+
+    /// 傾けて描くかだけを変えた写し (テストで、斜体のフォントがあるかどうかによらず確かめるため)。
+    /// 使うのは Windows だけで動くテストなので、ほかの環境では作らない (使わない関数の警告になる)。
+    #[cfg(all(test, windows))]
+    pub fn clone_with_oblique(&self, oblique: bool) -> Self {
+        Self {
+            font: self.font.clone(),
+            color: self.color,
+            oblique,
+        }
     }
 }
 
@@ -155,8 +398,24 @@ pub fn find_glyph<'a, 'b>(
     colored.or_else(|| faces.iter().find_map(glyph))
 }
 
+/// 幅を取らず、描かない文字か (練習問題 2-5)。
+///
+/// 異体字セレクタ (U+FE00〜U+FE0F・U+E0100〜U+E01EF)、ゼロ幅の空白や接合子 (U+200B〜U+200F)、
+/// 見えない演算子など (U+2060〜U+2064)、バイト順マーク (U+FEFF)。どれも前後の文字の見た目を
+/// 変えるための文字で、それだけを描くと「該当する文字なし」の四角になる。
+fn is_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
 /// メモリに割り当てたフォントのファイル。
-struct Font {
+struct FontFile {
     data: Mmap,
     /// フォントのコレクション (`.ttc`) の中の何番目のフォントか。
     index: u32,
@@ -164,17 +423,12 @@ struct Font {
     id: fontdb::ID,
 }
 
-impl Font {
-    /// OS のフォントから `family` を探して読み込む。
-    fn find(database: &fontdb::Database, family: &fontdb::Family<'_>) -> Result<Self, FontError> {
-        let query = fontdb::Query {
-            families: std::slice::from_ref(family),
-            ..fontdb::Query::default()
-        };
-        let id = database.query(&query).ok_or(FontError::NotFound)?;
+impl FontFile {
+    /// OS のフォントの一覧から、番号 `id` のフォントを読み込む。
+    fn open(database: &fontdb::Database, id: fontdb::ID) -> Result<Self, FontError> {
         let (source, index) = database
             .face_source(id)
-            .expect("query で見つかったフォントには、読み込み元がある");
+            .expect("一覧で見つかったフォントには、読み込み元がある");
         // OS のフォントは、ファイルから読み込んだものしかない
         let (fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _)) = source else {
             return Err(FontError::NotFound);
@@ -185,8 +439,13 @@ impl Font {
                 path: path.clone(),
                 source,
             })?;
-        // 描くたびに確かめずに済むよう、読めるフォントかどうかを先に確かめておく
-        if FontRef::try_from_slice_and_index(&data, index).is_err() {
+        // 描くたびに確かめずに済むよう、読めるフォントかどうかを先に確かめておく。
+        // 大きさを決めるのに使う 1 em の大きさと高さが正でないフォントも、壊れているものとする
+        // (幅が無限大や NaN になり、並べられないため)
+        let usable = FontRef::try_from_slice_and_index(&data, index).is_ok_and(|font| {
+            font.units_per_em().is_some_and(|units| units > 0.0) && font.height_unscaled() > 0.0
+        });
+        if !usable {
             return Err(FontError::Invalid(path));
         }
         Ok(Self { data, index, id })
@@ -206,11 +465,12 @@ impl Font {
     }
 
     /// 描くときに使うフォント。フォントのデータを借用するだけで、コピーはしない。
-    fn face(&self) -> Face<'_> {
+    fn face(&self, oblique: bool) -> Face<'_> {
         Face {
             font: FontRef::try_from_slice_and_index(&self.data, self.index)
-                .expect("find で読めることを確かめたフォント"),
+                .expect("open で読めることを確かめたフォント"),
             color: ColorTable::parse(&self.data, self.index),
+            oblique,
         }
     }
 }
@@ -219,7 +479,7 @@ impl Font {
 ///
 /// v0 は、字形ごとに「形 (別の字形) と色」の層を下から重ねる形式。COLR v1 (グラデーションなど)
 /// にはまだ対応しないが、v1 の表にも v0 の部分があれば、それを使う。
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct ColorTable<'a> {
     /// COLR 表の BaseGlyphRecord の並び (字形の番号の順)。1 つ 6 バイト。
     base_glyphs: &'a [u8],
@@ -511,19 +771,109 @@ mod tests {
         assert_eq!(find_table(&[], 0, *b"COLR"), None);
     }
 
+    #[test]
+    fn detects_zero_width_characters() {
+        assert!(is_zero_width(EMOJI_PRESENTATION));
+        assert!(is_zero_width('\u{200D}'));
+        assert!(is_zero_width('\u{FEFF}'));
+        assert!(is_zero_width('\u{E0100}'));
+        assert!(!is_zero_width(' '));
+        assert!(!is_zero_width('😀'));
+    }
+
+    #[test]
+    fn numbers_variants_in_order() {
+        for (i, &(weight, style)) in VARIANTS.iter().enumerate() {
+            assert_eq!(variant(weight, style), i);
+        }
+    }
+
+    /// テストで使う本文の大きさのフォント (12 ポイント = 16 ピクセル)。
+    #[cfg(windows)]
+    const NORMAL: Font = Font {
+        size: 12,
+        weight: Weight::Normal,
+        style: Style::Roman,
+    };
+
     // フォントの有無は環境によるので、フォントが必ずある Windows でだけ確かめる
     #[cfg(windows)]
     #[test]
     fn loads_system_fonts_with_fallbacks() {
         let fonts = Fonts::load().unwrap();
         let faces = fonts.faces();
-        assert!(find_glyph(&faces, 'A', false).is_some());
+        let normal = faces.get(NORMAL);
+        assert!(find_glyph(normal, 'A', false).is_some());
         // 絵文字は、色の情報を持つフォント (Segoe UI Emoji) で見つかる
-        let (face, id) = find_glyph(&faces, '😀', false).unwrap();
+        let (face, id) = find_glyph(normal, '😀', false).unwrap();
         assert!(face.color_layers(id).is_some());
         // ☀ は本文のフォントにもあるが、U+FE0F が続くときは絵文字のフォントを使う
-        let (face, id) = find_glyph(&faces, '☀', true).unwrap();
+        let (face, id) = find_glyph(normal, '☀', true).unwrap();
         assert!(face.color_layers(id).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loads_bold_and_italic_variants() {
+        let fonts = Fonts::load().unwrap();
+        // 本文のフォント (HackGen Console NF・Yu Gothic・Arial など) には、太字のフォントがある
+        let regular = fonts.variants[0][0];
+        let bold = fonts.variants[variant(Weight::Bold, Style::Roman)][0];
+        assert_ne!(regular.file, bold.file);
+        assert!(!regular.oblique && !bold.oblique);
+        // 斜体のフォントがなければ、同じ太さのフォントを傾けて描く。あれば傾けない
+        for (weight, base) in [(Weight::Normal, regular), (Weight::Bold, bold)] {
+            let italic = fonts.variants[variant(weight, Style::Italic)][0];
+            assert_eq!(italic.oblique, italic.file == base.file);
+        }
+        // 斜体の組には、傾けない組のフォントを傾けたものが、同じ順にすべてそろっている
+        // (斜体のフォントにない文字も、傾けて描けるように)
+        for weight in [Weight::Normal, Weight::Bold] {
+            let roman = &fonts.variants[variant(weight, Style::Roman)];
+            let italic = &fonts.variants[variant(weight, Style::Italic)];
+            let slanted: Vec<_> = italic
+                .iter()
+                .filter(|s| s.oblique)
+                .map(|s| s.file)
+                .collect();
+            let upright: Vec<_> = roman.iter().map(|s| s.file).collect();
+            assert_eq!(slanted, upright);
+        }
+        // Segoe UI には斜体のフォントがあるが、そこにないアラビア文字は、傾けないフォントを傾けて描く。
+        // 本文のフォントがアラビア文字を持つ環境 (日本語のフォントがなく Arial になったときなど) では、
+        // 本文のフォントで描くので確かめない
+        let faces = fonts.faces();
+        if find_glyph(&faces.get(NORMAL)[..1], 'ب', false).is_none() {
+            let italic = Font {
+                style: Style::Italic,
+                ..NORMAL
+            };
+            let (face, _) = find_glyph(faces.get(italic), 'ب', false).unwrap();
+            assert!(face.oblique);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn measures_text_with_fallback_fonts() {
+        let fonts = Fonts::load().unwrap();
+        let faces = fonts.faces();
+        let em = NORMAL.pixels();
+        // 絵文字は、絵文字のフォントの送り幅で測る
+        let emoji = faces.measure("😀", NORMAL);
+        assert!(emoji > em * 0.5 && emoji < em * 2.0, "{emoji}");
+        // 幅のない文字や改行は、幅に数えない
+        assert_eq!(
+            faces.measure("a\u{200B}\u{200D}\n", NORMAL),
+            faces.measure("a", NORMAL)
+        );
+        assert_eq!(faces.measure("", NORMAL), 0.0);
+        // 幅は大きさに比例する
+        let double = Font { size: 24, ..NORMAL };
+        let ratio = faces.measure("日本 abc", double) / faces.measure("日本 abc", NORMAL);
+        assert!((ratio - 2.0).abs() < 0.001, "{ratio}");
+        let metrics = faces.metrics(NORMAL);
+        assert!(metrics.ascent > 0.0 && metrics.descent >= 0.0);
     }
 
     #[test]
