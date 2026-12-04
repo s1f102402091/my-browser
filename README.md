@@ -61,10 +61,12 @@ mise run run -- https://example.org/                # Web ページ (http / http
 mise run run -- file:///C:/Users/me/page.html       # ローカルファイル
 mise run run -- "data:text/html,Hello%20world!"     # URL に埋め込んだ内容
 mise run run -- view-source:https://example.org/   # HTML のソースをそのまま表示
+mise run run -- about:blank                         # 空のページ
 mise run run -- --text https://example.org/        # ウィンドウを開かずに端末に表示
 mise run run -- --rtl https://example.org/         # 行を右に寄せて描く (--text とは一緒に使えない)
 ```
 
+- ウィンドウで開くときは、URL が正しくなかったり、ページを読み込めなかったり (接続できない、ファイルがない、など) しても、ブラウザは止まらずに空のページ (`about:blank`) を開きます。理由は端末に表示し、ウィンドウを閉じたあとの終了コードを 1 にします。
 - mise は Windows で、空白を含む引数をうまく渡せません。URL の中の空白は `%20` と書いてください (`target\release\my-browser.exe` を直接起動するときは、空白のままでかまいません)。
 - data URL の中の `#` はフラグメントの始まりとみなされるので、`&#169;` のような数値の文字参照は `&%23169;` と書いてください (一般的なブラウザと同じ)。
 - 安全のため、ローカルファイルはコマンドラインで直接指定したときだけ開けます。リダイレクトでは開けません。ネットワーク上の共有フォルダ (`file://server/share/...`) も開けません。
