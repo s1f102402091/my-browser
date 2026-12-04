@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     match parse_args(&args) {
         Ok(Mode::Text(urls)) => print_pages(urls),
-        Ok(Mode::Window { url, direction }) => exit_code(open_window(url, direction)),
+        Ok(Mode::Window { url, direction }) => open_window(url, direction),
         Err(err) => exit_code(Err(err.into())),
     }
 }
@@ -133,16 +133,51 @@ fn exit_code(result: Result<(), Box<dyn Error>>) -> ExitCode {
 }
 
 /// ページをウィンドウに描く (第2章。本の `Browser().load(URL(sys.argv[1]))`)。
-fn open_window(url: Option<&OsString>, direction: Direction) -> Result<(), Box<dyn Error>> {
+///
+/// URL が不正なときや、ページを読み込めなかったときも、ブラウザは止めずに空のページ
+/// (`about:blank`) を開く (練習問題 2-6)。理由は端末に出し、ウィンドウを閉じたあとの
+/// 終了コードを失敗にする。
+fn open_window(url: Option<&OsString>, direction: Direction) -> ExitCode {
+    match show_page(url, direction) {
+        Ok(true) => ExitCode::SUCCESS,
+        // 読み込めなかった理由は、ウィンドウを開く前に表示してある
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => exit_code(Err(err)),
+    }
+}
+
+/// ウィンドウを開き、閉じられるまで表示する。ページを読み込めたかを返す。
+///
+/// `Err` になるのは、フォントを読めないなど、ブラウザ自体が動けないときだけ。
+fn show_page(url: Option<&OsString>, direction: Direction) -> Result<bool, Box<dyn Error>> {
+    // URL の誤りは、ブラウザを作る (フォントを読む) 前に知らせる。
+    // フォントを読めずに止まるときも、URL の誤りが分かるように
     let url = match url {
-        Some(arg) => parse(arg)?,
+        Some(arg) => parse(arg)
+            .inspect_err(|err| report_load_error(err.as_ref()))
+            .ok(),
         // URL を指定しなければ既定のページを開く (練習問題 1-2)
-        None => Url::default_page(),
+        None => Some(Url::default_page()),
     };
     let mut browser = Browser::new(direction)?;
-    browser.load(&url)?;
+    let loaded = match url {
+        Some(url) => browser
+            .load(&url)
+            .inspect_err(|err| report_load_error(err))
+            .is_ok(),
+        None => false,
+    };
+    if !loaded {
+        browser.load(&Url::blank())?;
+    }
     browser.run(close_after())?;
-    Ok(())
+    Ok(loaded)
+}
+
+/// ページを開けなかった理由を表示し、代わりに空のページを開くことを知らせる (練習問題 2-6)。
+fn report_load_error(err: &dyn Error) {
+    terminal::report(err);
+    eprintln!("空のページ (about:blank) を開きます");
 }
 
 /// 環境変数で指定された、ウィンドウを閉じるまでの時間。

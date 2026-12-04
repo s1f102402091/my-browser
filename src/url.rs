@@ -1,6 +1,6 @@
 //! URL の解析とページの取得 (本の `URL` クラスに相当)。
 //!
-//! 対応しているスキームは `http:` / `https:` / `file:` / `data:` と、
+//! 対応しているスキームは `http:` / `https:` / `file:` / `data:` と、空のページ `about:blank`、
 //! その前に付ける `view-source:`。
 //! HTTP の取得 (接続の使い回しとキャッシュを含む) は `client` モジュール、
 //! ローカルファイルは `file` モジュールに任せ、ここではどこから何を取ってくるかを受け持つ。
@@ -43,6 +43,8 @@ enum Target {
     File(PathBuf),
     /// `data:`。URL に埋め込まれた内容 (`%XX` を戻したもの)。
     Data(String),
+    /// `about:blank`。中身のない空のページ (練習問題 2-6)。
+    Blank,
 }
 
 impl Url {
@@ -62,6 +64,8 @@ impl Url {
             Target::File(file::path_from_url(rest).map_err(ParseError::FilePath)?)
         } else if let Some(rest) = strip_prefix_ignore_case(url, "data:") {
             Target::Data(parse_data(rest)?)
+        } else if let Some(rest) = strip_prefix_ignore_case(url, "about:") {
+            parse_about(rest)?
         } else {
             Target::Http(HttpUrl::parse(url)?)
         };
@@ -79,6 +83,14 @@ impl Url {
         }
     }
 
+    /// 空のページ `about:blank` (練習問題 2-6)。URL が不正なときや、ページを読み込めなかったときに開く。
+    pub fn blank() -> Self {
+        Self {
+            view_source: false,
+            target: Target::Blank,
+        }
+    }
+
     /// `view-source:` が付いていたか。
     pub fn is_view_source(&self) -> bool {
         self.view_source
@@ -90,6 +102,7 @@ impl Url {
             Target::Http(url) => url.request(client),
             Target::File(path) => Ok(Page::new(Cow::Owned(decode_text(file::read(path)?)))),
             Target::Data(content) => Ok(Page::new(Cow::Borrowed(content))),
+            Target::Blank => Ok(Page::new(Cow::Borrowed(""))),
         }
     }
 }
@@ -114,6 +127,19 @@ fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &s[prefix.len()..])
+}
+
+/// `about:` より後ろを解析する (練習問題 2-6)。対応しているのは空のページ `about:blank` だけ。
+///
+/// URL の標準と同じく、`blank` の部分は大文字・小文字を区別し、クエリ (`?` 以降) と
+/// フラグメント (`#` 以降) は見ない。
+fn parse_about(rest: &str) -> Result<Target, ParseError> {
+    let page = rest.split(['?', '#']).next().unwrap_or_default();
+    if page == "blank" {
+        Ok(Target::Blank)
+    } else {
+        Err(ParseError::UnsupportedAbout(page.to_owned()))
+    }
 }
 
 /// data URL の `data:` より後ろ (例: `text/html,Hello world!`) から内容を取り出す (練習問題 1-3)。
@@ -412,6 +438,8 @@ pub enum ParseError {
     UnsupportedBase64,
     /// file URL をローカルファイルのパスにできない。
     FilePath(PathError),
+    /// `about:blank` 以外の `about:` のページ。
+    UnsupportedAbout(String),
 }
 
 impl fmt::Display for ParseError {
@@ -441,6 +469,9 @@ impl fmt::Display for ParseError {
                 write!(f, "base64 の data URL にはまだ対応していません")
             }
             Self::FilePath(_) => write!(f, "file URL を解釈できません"),
+            Self::UnsupportedAbout(page) => {
+                write!(f, "対応していない about: のページです: about:{page}")
+            }
         }
     }
 }
@@ -722,6 +753,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_about_blank() {
+        for input in [
+            "about:blank",
+            "ABOUT:blank",
+            " about:blank ",
+            "about:blank#top",
+            "about:blank?x=1",
+        ] {
+            assert_eq!(Url::parse(input), Ok(Url::blank()), "{input}");
+        }
+        let source = Url::parse("view-source:about:blank").unwrap();
+        assert!(source.is_view_source());
+        assert_eq!(source.target, Target::Blank);
+        // blank の部分は大文字・小文字を区別する。ほかの about: には対応しない
+        for (input, page) in [
+            ("about:BLANK", "BLANK"),
+            ("about:config", "config"),
+            ("about:", ""),
+        ] {
+            assert_eq!(
+                Url::parse(input),
+                Err(ParseError::UnsupportedAbout(page.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn about_blank_is_an_empty_page() {
+        let mut client = Client::default();
+        let blank = Url::blank();
+        let page = blank.request(&mut client).unwrap();
+        assert_eq!(page.body, "");
+        assert!(page.cached.is_none());
+    }
+
+    #[test]
     fn rejects_unsupported_data_urls() {
         assert_eq!(
             Url::parse("data:text/html"),
@@ -831,6 +898,7 @@ mod tests {
             ("data:text/html,<p>phishing</p>", "data"),
             ("view-source:https://example.org/", "view-source"),
             ("javascript:alert(1)", "javascript"),
+            ("about:blank", "about"),
         ] {
             assert_eq!(
                 base.resolve(location),
