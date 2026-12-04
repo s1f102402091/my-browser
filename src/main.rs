@@ -2,6 +2,7 @@
 //!
 //! 「Web Browser Engineering」の章を進めるごとに機能を追加していく。
 //! 第2章から、ページをウィンドウに描く。`--text` を付けると、第1章と同じく端末に表示する。
+//! `--rtl` を付けると、行を右に寄せて描く (練習問題 2-7)。
 
 mod browser;
 mod cache;
@@ -23,16 +24,21 @@ mod url;
 use std::env;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use browser::Browser;
 use client::Client;
+use layout::Direction;
 use url::Url;
 
 /// 端末に表示するときに付けるオプション。
 const TEXT_OPTION: &str = "--text";
+
+/// 行を右に寄せて描くときに付けるオプション (練習問題 2-7)。
+const RTL_OPTION: &str = "--rtl";
 
 /// 最初に描いてからウィンドウを閉じるまでの時間 (ミリ秒) を指定する環境変数。
 /// `mise run mem` でメモリを測るときに使う。
@@ -42,11 +48,78 @@ fn main() -> ExitCode {
     // `env::args()` は Unicode として不正な引数で panic するので、`args_os()` で受け取る。
     // 引数の数で動きを変えるので、`Vec` に集める
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    match args.split_first() {
-        Some((first, urls)) if first == TEXT_OPTION => print_pages(urls),
-        _ => exit_code(open_window(&args)),
+    match parse_args(&args) {
+        Ok(Mode::Text(urls)) => print_pages(urls),
+        Ok(Mode::Window { url, direction }) => exit_code(open_window(url, direction)),
+        Err(err) => exit_code(Err(err.into())),
     }
 }
+
+/// コマンドラインで指定された動き方。
+#[derive(Debug, PartialEq)]
+enum Mode<'a> {
+    /// ページを端末に表示する (`--text` の後に URL をいくつでも)。
+    Text(&'a [OsString]),
+    /// ページをウィンドウに描く (URL は 1 つまで。省略すると既定のページ)。
+    Window {
+        url: Option<&'a OsString>,
+        direction: Direction,
+    },
+}
+
+/// コマンドラインの引数を読む。
+///
+/// `--text` は最初に置く。`--rtl` はウィンドウで描くときだけ使え、URL の前後どちらに置いてもよい。
+fn parse_args(args: &[OsString]) -> Result<Mode<'_>, ArgsError> {
+    let has_rtl = args.iter().any(|arg| arg == RTL_OPTION);
+    let text_at = args.iter().position(|arg| arg == TEXT_OPTION);
+    match text_at {
+        Some(_) if has_rtl => return Err(ArgsError::RtlWithText),
+        Some(0) => return Ok(Mode::Text(&args[1..])),
+        Some(_) => return Err(ArgsError::TextNotFirst),
+        None => {}
+    }
+    let direction = if has_rtl {
+        Direction::Rtl
+    } else {
+        Direction::Ltr
+    };
+    let mut urls = args.iter().filter(|arg| *arg != RTL_OPTION);
+    match (urls.next(), urls.next()) {
+        (url, None) => Ok(Mode::Window { url, direction }),
+        _ => Err(ArgsError::TooManyUrls),
+    }
+}
+
+/// コマンドラインの引数が正しくない理由。
+#[derive(Debug, PartialEq, Eq)]
+enum ArgsError {
+    /// `--rtl` と `--text` を一緒に指定した。
+    RtlWithText,
+    /// `--text` を最初以外に置いた。
+    TextNotFirst,
+    /// ウィンドウで開く URL を 2 つ以上指定した。
+    TooManyUrls,
+}
+
+impl fmt::Display for ArgsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RtlWithText => write!(
+                f,
+                "{RTL_OPTION} はウィンドウで描くときだけ使えます ({TEXT_OPTION} とは一緒に指定できません)"
+            ),
+            Self::TextNotFirst => write!(f, "{TEXT_OPTION} は最初に指定してください"),
+            Self::TooManyUrls => write!(
+                f,
+                "ウィンドウで開ける URL は 1 つだけです \
+                 (複数のページを続けて端末に表示するときは {TEXT_OPTION} を付けてください)"
+            ),
+        }
+    }
+}
+
+impl Error for ArgsError {}
 
 /// 読み込みの結果を終了コードにする。失敗していればエラーを表示する。
 fn exit_code(result: Result<(), Box<dyn Error>>) -> ExitCode {
@@ -60,20 +133,13 @@ fn exit_code(result: Result<(), Box<dyn Error>>) -> ExitCode {
 }
 
 /// ページをウィンドウに描く (第2章。本の `Browser().load(URL(sys.argv[1]))`)。
-fn open_window(args: &[OsString]) -> Result<(), Box<dyn Error>> {
-    let url = match args {
+fn open_window(url: Option<&OsString>, direction: Direction) -> Result<(), Box<dyn Error>> {
+    let url = match url {
+        Some(arg) => parse(arg)?,
         // URL を指定しなければ既定のページを開く (練習問題 1-2)
-        [] => Url::default_page(),
-        [arg] => parse(arg)?,
-        _ => {
-            return Err(format!(
-                "ウィンドウで開ける URL は 1 つだけです \
-                 (複数のページを続けて端末に表示するときは {TEXT_OPTION} を付けてください)"
-            )
-            .into());
-        }
+        None => Url::default_page(),
     };
-    let mut browser = Browser::new()?;
+    let mut browser = Browser::new(direction)?;
     browser.load(&url)?;
     browser.run(close_after())?;
     Ok(())
@@ -147,6 +213,53 @@ fn print_page(url: &Url, client: &mut Client) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn reads_command_line_modes() {
+        let url = OsString::from("https://example.org/");
+        let window = |url, direction| Ok(Mode::Window { url, direction });
+        assert_eq!(parse_args(&[]), window(None, Direction::Ltr));
+        assert_eq!(
+            parse_args(&args(&["https://example.org/"])),
+            window(Some(&url), Direction::Ltr)
+        );
+        // --rtl は URL の前後どちらでもよい
+        for list in [
+            ["--rtl", "https://example.org/"],
+            ["https://example.org/", "--rtl"],
+        ] {
+            assert_eq!(parse_args(&args(&list)), window(Some(&url), Direction::Rtl));
+        }
+        assert_eq!(parse_args(&args(&["--rtl"])), window(None, Direction::Rtl));
+        let text = args(&["--text", "a", "b"]);
+        assert_eq!(parse_args(&text), Ok(Mode::Text(&text[1..])));
+    }
+
+    #[test]
+    fn rejects_invalid_command_lines() {
+        // --rtl は端末に表示するときには使えない
+        for list in [
+            &["--text", "--rtl", "a"][..],
+            &["--rtl", "--text", "a"],
+            &["a", "--text", "--rtl"],
+        ] {
+            assert_eq!(parse_args(&args(list)), Err(ArgsError::RtlWithText));
+        }
+        // --text は最初に置く
+        assert_eq!(
+            parse_args(&args(&["a", "--text"])),
+            Err(ArgsError::TextNotFirst)
+        );
+        // ウィンドウで開ける URL は 1 つだけ
+        assert_eq!(
+            parse_args(&args(&["a", "--rtl", "b"])),
+            Err(ArgsError::TooManyUrls)
+        );
+    }
 
     #[test]
     fn parses_milliseconds() {
