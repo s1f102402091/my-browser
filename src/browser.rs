@@ -168,7 +168,7 @@ impl Browser {
                 if item.y > self.scroll + view_height {
                     continue;
                 }
-                let metrics = faces.metrics(item.font);
+                let metrics = faces.metrics(item.font());
                 if !on_screen(
                     item.y,
                     metrics.ascent + metrics.descent,
@@ -178,13 +178,13 @@ impl Browser {
                     continue;
                 }
                 let baseline = item.y - self.scroll + metrics.ascent;
-                for (face, id, x) in faces.glyphs(word, item.font) {
+                for (face, id, x) in faces.glyphs(word, item.font()) {
                     canvas.draw_glyph(
                         face,
                         id,
                         (item.x + x) * scale,
                         baseline * scale,
-                        item.font.pixels() * scale,
+                        item.font().pixels() * scale,
                         BLACK,
                     );
                 }

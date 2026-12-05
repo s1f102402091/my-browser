@@ -135,9 +135,10 @@ impl DisplayList {
     }
 }
 
-/// 描画の一覧の 1 項目。左上が `(x, y)` になるように (本の `anchor='nw'`)、単語を `font` で描く。
+/// 描画の一覧の 1 項目。左上が `(x, y)` になるように (本の `anchor='nw'`)、単語を `font()` で描く。
 ///
-/// 日本語のページでは項目が数万個になるので、16 バイトに収める。
+/// 日本語のページでは項目が数万個になるので、16 バイトに収める。フォントの太さと傾きは、
+/// 上付き・中央寄せの印と一緒に 1 バイトのビット (`Flags`) にまとめ、`font()` で組み立てる。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayItem {
     pub x: f32,
@@ -145,9 +146,104 @@ pub struct DisplayItem {
     /// 一覧の `text` の中で、単語が始まる位置。単語は次の項目の始まり (最後なら `text` の終わり)
     /// まで続く。
     start: u32,
-    pub font: Font,
+    /// 文字の大きさ (ポイント)。
+    size: u8,
+    flags: Flags,
     /// 前の単語とのあいだにあった区切り。
     gap: Gap,
+}
+
+impl DisplayItem {
+    /// 単語を描くフォント。
+    pub fn font(&self) -> Font {
+        Font {
+            size: self.size,
+            weight: if self.flags.has(Flags::BOLD) {
+                Weight::Bold
+            } else {
+                Weight::Normal
+            },
+            style: if self.flags.has(Flags::ITALIC) {
+                Style::Italic
+            } else {
+                Style::Roman
+            },
+        }
+    }
+
+    /// `<sup>` の中の深さ (練習問題 3-2)。上付き文字でなければ 0。
+    fn superscript(&self) -> u8 {
+        self.flags.superscript()
+    }
+
+    /// 中央に寄せる題名の中の単語か (練習問題 3-1)。
+    fn centered(&self) -> bool {
+        self.flags.has(Flags::CENTER)
+    }
+
+    /// 行の高さを決めるときに使う、ベースラインから上端と下端までの距離。
+    ///
+    /// 上付き文字は、上端をふつうの文字 (`<sup>` の外のフォント) の上端にそろえ、行の高さも
+    /// ふつうの文字で決める (上付き文字だけの行も、ふつうの行と同じ高さにする)。入れ子の上付き文字
+    /// も、外側の上付き文字と同じく、ふつうの文字の上端にそろえる。上付き文字の下端がふつうの文字の
+    /// 下端より下に出るときだけ、そこまでを下端とする。
+    fn extent(&self, measure: &impl Measure) -> Metrics {
+        let own = measure.metrics(self.font());
+        let depth = self.superscript();
+        if depth == 0 {
+            return own;
+        }
+        let outer = measure.metrics(outer(self.font(), depth));
+        Metrics {
+            ascent: outer.ascent,
+            descent: outer.descent.max(own.ascent + own.descent - outer.ascent),
+        }
+    }
+}
+
+/// 深さ `depth` の上付き文字 `font` の、`<sup>` の外のふつうの文字のフォント (1 段ごとに大きさが
+/// 2 倍)。上付き文字の大きさは端数を切り捨てているので、元の大きさとは 1 ポイントほど違うことがある。
+fn outer(font: Font, depth: u8) -> Font {
+    let size = (u32::from(font.size) << depth).min(u32::from(MAX_SIZE));
+    Font {
+        size: u8::try_from(size).expect("u8 の範囲に収めた"),
+        ..font
+    }
+}
+
+/// 項目の太さ・傾き・中央寄せの印と、上付き文字の深さ (1 バイト)。
+///
+/// 下の 3 ビットが印、その上の 2 ビットが `<sup>` の深さ (0〜3。4 段より深い入れ子も 3 とする)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Flags(u8);
+
+impl Flags {
+    const BOLD: u8 = 0b001;
+    const ITALIC: u8 = 0b010;
+    /// 中央に寄せる題名の中 (練習問題 3-1)。
+    const CENTER: u8 = 0b100;
+    const SUPERSCRIPT_SHIFT: u32 = 3;
+    /// 数えられる `<sup>` の深さ。
+    const MAX_SUPERSCRIPT: u8 = 3;
+
+    fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn with(self, flag: u8, on: bool) -> Self {
+        if on { Self(self.0 | flag) } else { self }
+    }
+
+    fn superscript(self) -> u8 {
+        (self.0 >> Self::SUPERSCRIPT_SHIFT) & Self::MAX_SUPERSCRIPT
+    }
+
+    /// `<sup>` の深さを `depth` にする (3 より深ければ 3)。
+    fn with_superscript(self, depth: u32) -> Self {
+        let depth =
+            u8::try_from(depth.min(u32::from(Self::MAX_SUPERSCRIPT))).expect("3 以下に収めた");
+        Self(self.0 | depth << Self::SUPERSCRIPT_SHIFT)
+    }
 }
 
 /// 一覧の `i` 番目の単語。
@@ -303,6 +399,10 @@ struct Layout<'m, M> {
     style: Style,
     /// 文字の大きさ (ポイント)。閉じタグで元に戻せるよう、範囲に収める前の値を持つ。
     size: i32,
+    /// `<sup>` の中の深さ (練習問題 3-2)。1 段ごとに大きさを半分にする。
+    superscript: u32,
+    /// `<h1 class="title">` の中か (練習問題 3-1)。
+    title: bool,
     /// 次の単語の前にある区切り。
     gap: Gap,
 }
@@ -315,6 +415,8 @@ impl<'m, M: Measure> Layout<'m, M> {
             weight: Weight::Normal,
             style: Style::Roman,
             size: BASE_SIZE,
+            superscript: 0,
+            title: false,
             gap: Gap::default(),
         }
     }
@@ -327,14 +429,16 @@ impl<'m, M: Measure> Layout<'m, M> {
                     self.segment(&segment);
                 }
             }
-            Token::Tag(tag) => self.tag(tag_name(tag)),
+            Token::Tag(tag) => self.tag(tag),
         }
     }
 
     /// タグで、文字の太さ・傾き・大きさを変えたり、行を変えたりする。
     ///
-    /// 対応するのは本と同じタグだけ。ほかのタグ (`<p>` など) は無視する。
-    fn tag(&mut self, name: &str) {
+    /// 対応するのは本と同じタグと、練習問題の `<h1 class="title">` と `<sup>` だけ。
+    /// ほかのタグ (`<p>` など) は無視する。
+    fn tag(&mut self, tag: &str) {
+        let name = tag_name(tag);
         // 大文字・小文字を区別せずに比べる。対応するタグの名前は 6 文字まで
         let mut buffer = [0; 6];
         let Some(lower) = buffer.get_mut(..name.len()) else {
@@ -353,6 +457,23 @@ impl<'m, M: Measure> Layout<'m, M> {
             b"/big" => self.size = self.size.saturating_sub(BIG_STEP),
             b"br" => self.gap = self.gap.with_line_break(),
             b"/p" => self.gap = self.gap.with_paragraph(),
+            b"sup" => self.superscript = self.superscript.saturating_add(1),
+            b"/sup" => self.superscript = self.superscript.saturating_sub(1),
+            // 本と同じく、属性がちょうど `class="title"` の `<h1>` だけを中央に寄せる
+            // (属性をきちんと読むのは第4章)。第3章では `<h1>` で行が変わらないので、題名の前後で
+            // 行を変え、題名だけの行にする
+            b"h1" => {
+                self.title = tag[name.len()..].trim_matches(is_space) == r#"class="title""#;
+                if self.title {
+                    self.gap = self.gap.with_line_break();
+                }
+            }
+            b"/h1" => {
+                if self.title {
+                    self.gap = self.gap.with_line_break();
+                }
+                self.title = false;
+            }
             _ => {}
         }
     }
@@ -385,11 +506,17 @@ impl<'m, M: Measure> Layout<'m, M> {
             return;
         };
         push_collapsed(text, word);
+        let flags = Flags::default()
+            .with(Flags::BOLD, font.weight == Weight::Bold)
+            .with(Flags::ITALIC, font.style == Style::Italic)
+            .with(Flags::CENTER, self.title)
+            .with_superscript(self.superscript);
         items.push(DisplayItem {
             x: 0.0,
             y: 0.0,
             start,
-            font,
+            size: font.size,
+            flags,
             gap: std::mem::take(&mut self.gap),
         });
         let i = items.len() - 1;
@@ -397,8 +524,14 @@ impl<'m, M: Measure> Layout<'m, M> {
     }
 
     /// 今の太さ・傾き・大きさのフォント (本の `get_font(self.size, self.weight, self.style)`)。
+    ///
+    /// 上付き文字は、`<sup>` の深さごとに大きさを半分にする (ポイントの端数は切り捨て)。
     fn font(&self) -> Font {
         let size = self.size.clamp(i32::from(MIN_SIZE), i32::from(MAX_SIZE));
+        let size = size
+            .checked_shr(self.superscript)
+            .unwrap_or(0)
+            .max(i32::from(MIN_SIZE));
         Font {
             size: u8::try_from(size).expect("u8 の範囲に収めた"),
             weight: self.weight,
@@ -445,7 +578,7 @@ impl<'m, M: Measure> Lines<'m, M> {
     /// `items[i]` の単語 `word` を今の行に置く。右端を超えるなら、次の行に送る (本の `word`)。
     /// 縦の位置は、行が終わったとき (`flush`) に決める。
     fn place(&mut self, items: &mut [DisplayItem], i: usize, word: &str) {
-        let DisplayItem { font, gap, .. } = items[i];
+        let (font, gap) = (items[i].font(), items[i].gap);
         if gap.line_break() {
             self.flush(items, i);
         }
@@ -454,7 +587,7 @@ impl<'m, M: Measure> Lines<'m, M> {
         let mut x = self.cursor_x;
         // 空白の幅は、本と同じく前の単語のフォントで測る。行の最初には空白を入れない
         if gap.space() && i > self.line_start {
-            x += self.measure.measure(" ", items[i - 1].font);
+            x += self.measure.measure(" ", items[i - 1].font());
         }
         if x + w > self.width - HSTEP {
             self.flush(items, i);
@@ -466,31 +599,38 @@ impl<'m, M: Measure> Lines<'m, M> {
     }
 
     /// 今の行 (`items[self.line_start..end]`) の単語を、同じベースラインにそろえて置き、
-    /// 次の行に移る (本の `flush`)。
+    /// 次の行に移る (本の `flush`)。上付き文字は、上端を外側の文字の上端にそろえる (練習問題 3-2)。
     fn flush(&mut self, items: &mut [DisplayItem], end: usize) {
         let line = &mut items[self.line_start..end];
         if line.is_empty() {
             return;
         }
         let measure = self.measure;
-        let metrics = |item: &DisplayItem| measure.metrics(item.font);
         let max_ascent = line
             .iter()
-            .map(|item| metrics(item).ascent)
+            .map(|item| item.extent(measure).ascent)
             .fold(0.0, f32::max);
         let baseline = self.cursor_y + LEADING * max_ascent;
         for item in line.iter_mut() {
-            item.y = baseline - metrics(item).ascent;
+            item.y = baseline - item.extent(measure).ascent;
         }
         let max_descent = line
             .iter()
-            .map(|item| metrics(item).descent)
+            .map(|item| item.extent(measure).descent)
             .fold(0.0, f32::max);
         self.cursor_y = baseline + LEADING * max_descent;
-        // 右に寄せるときは、行の右端が、右端から `HSTEP` のところに来るようにずらす
-        // (練習問題 2-7)。極端に狭い画面で左にはみ出さないよう、左には動かさない
-        if self.direction == Direction::Rtl {
-            let shift = (self.width - HSTEP - self.line_right).max(0.0);
+        // 行をずらす量。題名の行は、左右の余白の間の真ん中に寄せる (練習問題 3-1。`--rtl` でも)。
+        // 右に寄せるときは、行の右端が、右端から `HSTEP` のところに来るようにする (練習問題 2-7)。
+        // 極端に狭い画面で左にはみ出さないよう、どちらも左には動かさない
+        let space = (self.width - HSTEP - self.line_right).max(0.0);
+        let shift = if line[0].centered() {
+            space / 2.0
+        } else if self.direction == Direction::Rtl {
+            space
+        } else {
+            0.0
+        };
+        if shift > 0.0 {
             for item in line.iter_mut() {
                 item.x += shift;
             }
@@ -690,7 +830,7 @@ mod tests {
             "<b>a</b><i>b</i><small>c</small><big>d</big><B class=x>e</b> f",
             WIDTH,
         );
-        let font = |word| find(&display_list, word).font;
+        let font = |word| find(&display_list, word).font();
         assert_eq!(
             font("a"),
             Font {
@@ -728,7 +868,7 @@ mod tests {
             "</big>".repeat(30)
         );
         let display_list = lay(&html, WIDTH);
-        let size = |word| find(&display_list, word).font.size;
+        let size = |word| find(&display_list, word).font().size;
         assert_eq!(size("a"), MIN_SIZE);
         // 範囲に収める前の値で戻すので、閉じタグで元の大きさに戻る
         assert_eq!(size("b"), 12);
@@ -754,7 +894,7 @@ mod tests {
     #[test]
     fn aligns_words_on_common_baseline() {
         let display_list = lay("a<big>b</big>", WIDTH);
-        let big = find(&display_list, "b").font;
+        let big = find(&display_list, "b").font();
         // 行でいちばん大きいアセントから、ベースラインを決める
         let baseline = VSTEP + LEADING * Fixed.metrics(big).ascent;
         assert_eq!(find(&display_list, "a").y, baseline - 12.0);
@@ -778,7 +918,7 @@ mod tests {
 
     #[test]
     fn relayout_gives_the_same_result_as_layout() {
-        let html = "日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
+        let html = "<h1 class=\"title\">題名の行</h1><br>x<sup>2</sup>と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
             .repeat(20);
         for direction in [Direction::Ltr, Direction::Rtl] {
             let mut display_list = layout(lex(&html), &Fixed, WIDTH, direction);
@@ -813,7 +953,12 @@ mod tests {
         assert_eq!(line(LINE1), "<p>a</p>");
         assert_eq!(line(LINE2), "<b>b</b>");
         // ソースの中のタグでは、フォントを変えない
-        assert!(display_list.items().iter().all(|item| item.font == NORMAL));
+        assert!(
+            display_list
+                .items()
+                .iter()
+                .all(|item| item.font() == NORMAL)
+        );
     }
 
     #[test]
@@ -823,6 +968,96 @@ mod tests {
         assert_eq!(display_list.items.capacity(), display_list.items.len());
         // 単語の中の空白をまとめた分 (1 バイト) だけ、文字の領域は多めに確保する
         assert_eq!(display_list.text.capacity(), display_list.text.len() + 1);
+    }
+
+    #[test]
+    fn centers_title_lines() {
+        // 題名の行は、左右の余白の間の真ん中に寄せる。"Formatting Text" は 80 + 8 + 32 で、
+        // 右端が 133。幅 400 なら右に (400 - 13 - 133) / 2 = 127 ずらす
+        let display_list = lay("<h1 class=\"title\">Formatting Text</h1><br>body", 400.0);
+        assert_eq!(find(&display_list, "Formatting").x, HSTEP + 127.0);
+        assert_eq!(find(&display_list, "Text").x, HSTEP + 127.0 + 88.0);
+        assert_eq!(find(&display_list, "body").x, HSTEP);
+        // 折り返した題名は、1 行ずつ寄せる。幅 100 では "Formatting" (80) だけで右端を超えるので
+        // 動かさず、"Text" (32) は (100 - 13 - 45) / 2 = 21 ずらす
+        let display_list = lay("<h1 class=\"title\">Formatting Text</h1>", 100.0);
+        assert_eq!(find(&display_list, "Formatting").x, HSTEP);
+        assert_eq!(find(&display_list, "Text").x, HSTEP + 21.0);
+        // タグの名前は大文字・小文字を区別しない。右に寄せるときも、題名は中央に寄せる
+        let display_list = layout(
+            lex("<H1 class=\"title\">ab</H1>"),
+            &Fixed,
+            400.0,
+            Direction::Rtl,
+        );
+        assert_eq!(
+            find(&display_list, "ab").x,
+            HSTEP + (400.0 - HSTEP - 29.0) / 2.0
+        );
+    }
+
+    #[test]
+    fn centers_only_title_h1() {
+        // 本と同じく、属性がちょうど class="title" の <h1> だけ
+        for html in [
+            "<h1>ab</h1>",
+            "<h1 id=\"x\">ab</h1>",
+            "<h1 class=\"title main\">ab</h1>",
+        ] {
+            assert_eq!(find(&lay(html, 400.0), "ab").x, HSTEP, "{html}");
+        }
+        // 題名の前後で行を変え、題名だけを寄せる
+        let display_list = lay("a <h1 class=\"title\">b</h1> c", 400.0);
+        assert_eq!(find(&display_list, "a").x, HSTEP);
+        let b = find(&display_list, "b");
+        assert_eq!((b.x, b.y), (HSTEP + (400.0 - HSTEP - 21.0) / 2.0, LINE2));
+        let c = find(&display_list, "c");
+        assert_eq!((c.x, c.y), (HSTEP, LINE2 + 20.0));
+        // ほかの <h1> では行を変えない
+        assert_eq!(find(&lay("a<h1>b</h1>", 400.0), "b").y, LINE1);
+    }
+
+    #[test]
+    fn draws_superscripts_half_size_at_top() {
+        let display_list = lay("x<sup>2</sup> y<br>z", WIDTH);
+        let x = find(&display_list, "x");
+        let two = find(&display_list, "2");
+        // 大きさは半分。上端は、ふつうの文字の上端にそろう
+        assert_eq!(two.font().size, 6);
+        assert_eq!(two.y, x.y);
+        // 幅は半分の大きさで測る ("2" は 4)
+        assert_eq!(find(&display_list, "y").x, HSTEP + 8.0 + 4.0 + 4.0);
+        // 上付き文字があっても、行の高さは変わらない
+        assert_eq!(find(&display_list, "z").y, LINE2);
+    }
+
+    #[test]
+    fn nests_and_closes_superscripts() {
+        let display_list = lay("<sup>a<sup>b</sup>c</sup>d<big><sup>e</sup></big>", WIDTH);
+        let size = |word| find(&display_list, word).font().size;
+        assert_eq!((size("a"), size("b"), size("c"), size("d")), (6, 3, 6, 12));
+        // 入れ子の上付き文字も、ふつうの文字の上端にそろえる
+        let y = |word| find(&display_list, word).y;
+        assert_eq!((y("a"), y("b"), y("c")), (y("d"), y("d"), y("d")));
+        // 大きくした文字の上付きは、その半分
+        assert_eq!(size("e"), 8);
+        // 上付き文字だけの行も、ふつうの行と同じ高さ
+        let display_list = lay("<sup>1</sup><br>z", WIDTH);
+        assert_eq!(find(&display_list, "1").y, LINE1);
+        assert_eq!(find(&display_list, "z").y, LINE2);
+        // 閉じタグが多くても、大きさは元のまま
+        assert_eq!(find(&lay("</sup></sup>a", WIDTH), "a").font(), NORMAL);
+    }
+
+    #[test]
+    fn packs_flags_and_superscript_depth() {
+        let flags = Flags::default()
+            .with(Flags::BOLD, true)
+            .with(Flags::CENTER, true)
+            .with_superscript(7);
+        assert!(flags.has(Flags::BOLD) && flags.has(Flags::CENTER) && !flags.has(Flags::ITALIC));
+        assert_eq!(flags.superscript(), Flags::MAX_SUPERSCRIPT);
+        assert_eq!(Flags::default().with_superscript(2).superscript(), 2);
     }
 
     #[test]
