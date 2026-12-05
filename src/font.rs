@@ -403,10 +403,14 @@ pub fn find_glyph<'a, 'b>(
 /// 異体字セレクタ (U+FE00〜U+FE0F・U+E0100〜U+E01EF)、ゼロ幅の空白や接合子 (U+200B〜U+200F)、
 /// 見えない演算子など (U+2060〜U+2064)、バイト順マーク (U+FEFF)。どれも前後の文字の見た目を
 /// 変えるための文字で、それだけを描くと「該当する文字なし」の四角になる。
+///
+/// ソフトハイフン (U+00AD) も、折り返さないところでは見せない (練習問題 3-3。行末で折り返したとき
+/// だけ、並べる側がハイフンを描く)。
 fn is_zero_width(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}'
+        '\u{AD}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{2060}'..='\u{2064}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
@@ -777,6 +781,7 @@ mod tests {
         assert!(is_zero_width('\u{200D}'));
         assert!(is_zero_width('\u{FEFF}'));
         assert!(is_zero_width('\u{E0100}'));
+        assert!(is_zero_width('\u{AD}'));
         assert!(!is_zero_width(' '));
         assert!(!is_zero_width('😀'));
     }

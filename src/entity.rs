@@ -24,6 +24,8 @@ pub fn decode(s: &str) -> Option<(char, usize)> {
         "quot" | "QUOT" => '"',
         "apos" => '\'',
         "nbsp" => '\u{A0}',
+        // ソフトハイフン (練習問題 3-3)。行末に来たときだけハイフンとして描く
+        "shy" => '\u{AD}',
         _ => decode_numeric(name.strip_prefix('#')?)?,
     };
     // `&` + 名前 + `;`
@@ -97,6 +99,7 @@ mod tests {
         assert_eq!(decode("&quot;"), Some(('"', 6)));
         assert_eq!(decode("&apos;"), Some(('\'', 6)));
         assert_eq!(decode("&nbsp;"), Some(('\u{A0}', 6)));
+        assert_eq!(decode("&shy;"), Some(('\u{AD}', 5)));
         assert_eq!(decode("&LT;"), Some(('<', 4)));
     }
 

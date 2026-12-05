@@ -178,13 +178,23 @@ impl Browser {
                     continue;
                 }
                 let baseline = item.y - self.scroll + metrics.ascent;
-                for (face, id, x) in faces.glyphs(word, item.font()) {
+                let font = item.font();
+                // ソフトハイフンのところで折り返した行の行末には、ハイフンを描く (練習問題 3-3)
+                let hyphen = item.hyphenated().then(|| (faces.measure(word, font), "-"));
+                let glyphs = faces.glyphs(word, font).chain(hyphen.into_iter().flat_map(
+                    |(offset, hyphen)| {
+                        faces
+                            .glyphs(hyphen, font)
+                            .map(move |(face, id, x)| (face, id, offset + x))
+                    },
+                ));
+                for (face, id, x) in glyphs {
                     canvas.draw_glyph(
                         face,
                         id,
                         (item.x + x) * scale,
                         baseline * scale,
-                        item.font().pixels() * scale,
+                        font.pixels() * scale,
                         BLACK,
                     );
                 }
