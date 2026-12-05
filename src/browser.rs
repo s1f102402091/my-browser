@@ -23,10 +23,10 @@ use winit::window::{Window, WindowId};
 use crate::canvas::{BLACK, BLUE, Canvas, WHITE};
 use crate::client::Client;
 use crate::font::{FontError, Fonts};
+use crate::html;
 use crate::layout::{
     Direction, DisplayList, HEIGHT, HSTEP, Measure, VSTEP, WIDTH, layout, relayout,
 };
-use crate::lex::{lex, source};
 use crate::url::{RequestError, Url};
 
 /// ↓↑キーを 1 回押したときにスクロールする量 (本の `SCROLL_STEP`)。
@@ -89,18 +89,19 @@ impl Browser {
         })
     }
 
-    /// ページを読み込み、単語を並べる (本の `Browser.load`)。
+    /// ページを読み込み、HTML の木を作って、単語を並べる (本の `Browser.load`)。
     pub fn load(&mut self, url: &Url) -> Result<(), RequestError> {
         let page = url.request(&mut self.client)?;
         let faces = self.fonts.faces();
         let (width, direction) = (self.layout_width, self.direction);
-        // view-source: なら、HTML をタグも含めてそのまま並べる (練習問題 1-5)。
-        // 並べ直すときは描画の一覧の単語を使うので、トークンや本文は持ち続けない
-        self.display_list = if url.is_view_source() {
-            layout(source(&page.body), &faces, width, direction)
+        // view-source: なら、HTML をタグも含めてそのまま並べる (練習問題 1-5)
+        let tree = if url.is_view_source() {
+            html::source(&page.body)
         } else {
-            layout(lex(&page.body), &faces, width, direction)
+            html::parse(&page.body)
         };
+        // 並べ直すときは描画の一覧の単語を使うので、木や本文は持ち続けない
+        self.display_list = layout(&tree, &faces, width, direction);
         self.scroll = 0.0;
         Ok(())
     }
@@ -611,7 +612,8 @@ mod tests {
 
     #[test]
     fn keeps_top_word_in_place_when_relayout() {
-        let mut display_list = layout(lex(&"word ".repeat(1000)), &Fixed, WIDTH, Direction::Ltr);
+        let body = "word ".repeat(1000);
+        let mut display_list = layout(&html::parse(&body), &Fixed, WIDTH, Direction::Ltr);
         // 500 語目の行の上端が、画面の上端から 5 の位置に見えるようにスクロールしておく
         let scroll = display_list.items()[500].y - 5.0;
         let top = display_list.items().partition_point(|item| item.y < scroll);

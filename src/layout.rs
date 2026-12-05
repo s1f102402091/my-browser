@@ -1,12 +1,13 @@
 //! テキストの配置 (本の `Layout`)。単語をどこに、どのフォントで描くかを決め、描画の一覧を作る。
 //!
 //! 第3章で、1 文字ずつ同じ間隔で並べる方法から、単語ごとに幅を測って並べる方法に変える。
+//! 第4章で、トークンの列ではなく HTML の木 (`html::Tree`) をたどって並べるように変える。
 //! 幅と高さはフォントで測るが、測り方 (`Measure`) は外から受け取るので、フォントのない環境 (CI)
 //! でも固定の幅でテストできる。座標は、画面の拡大率を掛ける前の大きさ (論理ピクセル) で表す。
 
 use unicode_linebreak::linebreaks;
 
-use crate::lex::Token;
+use crate::html::{Element, Tree, Visit, is_space};
 
 /// ウィンドウを開くときの幅と高さ (本の `WIDTH, HEIGHT`)。開いたあとは大きさを変えられる
 /// (練習問題 2-3)。
@@ -107,8 +108,8 @@ pub trait Measure {
 /// 約 +9 MB の見積もり)。そこで単語の文字は 1 本の文字列 `text` に順につなげて持ち、項目には
 /// 位置と範囲とフォントだけを持たせる。
 ///
-/// ウィンドウの大きさを変えたら、この一覧の単語を並べ直す (練習問題 2-3。並べる前のトークンは
-/// 持ち続けない)。読み込んだページの本文より長く使うので、借用ではなく所有する。
+/// ウィンドウの大きさを変えたら、この一覧の単語を並べ直す (練習問題 2-3。HTML の木は持ち続け
+/// ない)。読み込んだページの本文より長く使うので、借用ではなく所有する。
 #[derive(Debug, Default)]
 pub struct DisplayList {
     /// 単語の文字を、並べる順につなげたもの (単語の間の空白は含まない)。
@@ -335,32 +336,28 @@ impl Gap {
     }
 }
 
-/// トークンを並べて、描画の一覧を作る (本の `Layout(tokens).display_list`)。
+/// HTML の木の単語を並べて、描画の一覧を作る (本の `Layout(tree).display_list`)。
 ///
 /// 文字の幅と高さは `measure` で測り、幅 `width` の右端の手前で折り返す。
 ///
-/// トークンは 2 回読む。1 回目で単語の数と文字の量を数え、その大きさの領域を一度で確保してから、
+/// 木は 2 回たどる。1 回目で単語の数と文字の量を数え、その大きさの領域を一度で確保してから、
 /// 2 回目で並べる (伸ばしながら足すと、最大で 2 倍近い領域を使うため。第2章と同じ考え方)。
-/// 1 回目もタグの状態を含めて同じ `Layout` で読むので、`<abbr>` や `<pre>` で単語の分け方が
-/// 変わっても数が合う。トークンの列 (`lex` の戻り値) は本文を指す位置を持つだけなので、写しても安い。
-pub fn layout<'a, M: Measure>(
-    tokens: impl IntoIterator<Item = Token<'a>> + Clone,
+/// 1 回目もタグの状態を含めて同じ `Layout` でたどるので、`<abbr>` や `<pre>` で単語の分け方が
+/// 変わっても数が合う。
+pub fn layout<M: Measure>(
+    tree: &Tree<'_>,
     measure: &M,
     width: f32,
     direction: Direction,
 ) -> DisplayList {
     let mut counter = Layout::new(measure, width, direction);
     counter.count = Some(Count::default());
-    for token in tokens.clone() {
-        counter.token(&token);
-    }
+    counter.recurse(tree);
     let count = counter.count.unwrap_or_default();
     let mut layout = Layout::new(measure, width, direction);
     layout.display_list.items.reserve_exact(count.words);
     layout.display_list.text.reserve_exact(count.bytes);
-    for token in tokens {
-        layout.token(&token);
-    }
+    layout.recurse(tree);
     layout.finish()
 }
 
@@ -422,7 +419,7 @@ pub fn relayout<M: Measure>(
     *height = lines.finish(items, *end);
 }
 
-/// トークンを順に読んで単語に分け、描画の一覧に足す (本の `Layout` の、タグとテキストを
+/// HTML の木をたどって単語に分け、描画の一覧に足す (本の `Layout` の、タグとテキストを
 /// 読む部分)。行に並べるのは `Lines` に任せる。
 struct Layout<'m, M> {
     display_list: DisplayList,
@@ -441,9 +438,16 @@ struct Layout<'m, M> {
     pre: Option<Pre>,
     /// 次の単語の前にある区切り。
     gap: Gap,
+    /// 表示しない要素 (`HIDDEN_TAGS`) の中の深さ。0 でなければ、中のテキストもタグも無視する。
+    hidden: usize,
     /// 単語を並べずに数えるだけのとき (`layout` の 1 回目) の数。
     count: Option<Count>,
 }
+
+/// 中身を表示しない要素 (#25)。`<head>` の中の `<title>` や、`<script>` の JavaScript、`<style>` の
+/// CSS が本文に並ばないようにする (本では練習問題 5-2 と 6-6 で扱う)。JavaScript を動かさないので、
+/// `<body>` の中の `<noscript>` は表示する (`<head>` の中のものは、`<head>` ごと表示しない)。
+const HIDDEN_TAGS: [&str; 3] = ["head", "script", "style"];
 
 /// `<pre>` の中の状態 (練習問題 3-5)。
 #[derive(Debug, Clone, Copy)]
@@ -486,78 +490,109 @@ impl<'m, M: Measure> Layout<'m, M> {
             abbr: false,
             pre: None,
             gap: Gap::default(),
+            hidden: 0,
             count: None,
         }
     }
 
-    /// トークンを 1 つ読む (本の `Layout.token`)。
-    fn token(&mut self, token: &Token<'_>) {
-        match token {
-            Token::Text(text) if self.pre.is_some() => self.preformatted(text),
-            Token::Text(text) => {
-                for segment in segments(text) {
-                    self.segment(&segment);
-                }
+    /// 木をたどって、要素とテキストを順に読む (本の `Layout.recurse`)。
+    ///
+    /// 本は再帰でたどるが、深い入れ子でスタックがあふれないよう、`walk` で再帰せずに同じ順番で
+    /// たどる (`open_tag`・子・`close_tag` の順)。
+    fn recurse(&mut self, tree: &Tree<'_>) {
+        for visit in tree.root().walk() {
+            match visit {
+                Visit::Open(element) => self.open_tag(element),
+                Visit::Text(text) => self.text(text),
+                Visit::Close(element) => self.close_tag(element),
             }
-            Token::Tag(tag) => self.tag(tag),
         }
     }
 
-    /// タグで、文字の太さ・傾き・大きさを変えたり、行を変えたりする。
+    /// テキストを単語に分けて並べる (本の `recurse` の、`Text` の節を読む部分)。
+    fn text(&mut self, text: &str) {
+        if self.hidden > 0 {
+            return;
+        }
+        if self.pre.is_some() {
+            self.preformatted(text);
+            return;
+        }
+        for segment in segments(text) {
+            self.segment(&segment);
+        }
+    }
+
+    /// 開きタグで、文字の太さ・傾き・大きさを変えたり、行を変えたりする (本の `open_tag`)。
     ///
     /// 対応するのは本と同じタグと、練習問題の `<h1 class="title">`・`<sup>`・`<abbr>`・`<pre>` だけ。
-    /// ほかのタグ (`<p>` など) は無視する。
-    fn tag(&mut self, tag: &str) {
-        let name = tag_name(tag);
-        // `<pre>` の直後の改行を無視するのは、間にタグがないときだけ
-        if let Some(pre) = &mut self.pre {
-            pre.at_start = false;
-        }
-        // 大文字・小文字を区別せずに比べる。対応するタグの名前は 6 文字まで
-        let mut buffer = [0; 6];
-        let Some(lower) = buffer.get_mut(..name.len()) else {
+    /// ほかのタグは無視する。
+    fn open_tag(&mut self, element: Element<'_>) {
+        self.end_pre_start();
+        if self.hidden > 0 || HIDDEN_TAGS.iter().any(|tag| element.is(tag)) {
+            self.hidden += 1;
             return;
-        };
-        lower.copy_from_slice(name.as_bytes());
-        lower.make_ascii_lowercase();
-        match &*lower {
+        }
+        let mut buffer = [0; NAME_BUFFER];
+        match lowercase(element.tag(), &mut buffer) {
             b"i" => self.style = Style::Italic,
-            b"/i" => self.style = Style::Roman,
             b"b" => self.weight = Weight::Bold,
-            b"/b" => self.weight = Weight::Normal,
             b"small" => self.size = self.size.saturating_sub(SMALL_STEP),
-            b"/small" => self.size = self.size.saturating_add(SMALL_STEP),
             b"big" => self.size = self.size.saturating_add(BIG_STEP),
-            b"/big" => self.size = self.size.saturating_sub(BIG_STEP),
             b"br" => self.gap = self.gap.with_line_break(),
-            b"/p" => self.gap = self.gap.with_paragraph(),
             b"sup" => self.superscript = self.superscript.saturating_add(1),
-            b"/sup" => self.superscript = self.superscript.saturating_sub(1),
-            // 本と同じく、属性がちょうど `class="title"` の `<h1>` だけを中央に寄せる
-            // (属性をきちんと読むのは第4章)。第3章では `<h1>` で行が変わらないので、題名の前後で
-            // 行を変え、題名だけの行にする
+            // 本と同じく、属性がちょうど `class="title"` の `<h1>` だけを中央に寄せる。
+            // `<h1>` で行が変わるのは第5章からなので、題名の前後で行を変え、題名だけの行にする
             b"h1" => {
-                self.title = tag[name.len()..].trim_matches(is_space) == r#"class="title""#;
+                self.title = is_title(element);
                 if self.title {
                     self.gap = self.gap.with_line_break();
                 }
             }
-            b"/h1" => {
+            b"abbr" => self.abbr = true,
+            // `<pre>` で行が変わるのも第5章からなので、`<pre>` の前後で行を変える
+            b"pre" => {
+                self.gap = self.gap.with_line_break();
+                self.pre = Some(Pre::new());
+            }
+            _ => {}
+        }
+    }
+
+    /// 閉じタグで、開きタグで変えたものを元に戻す (本の `close_tag`)。
+    ///
+    /// 木をたどるので、閉じタグを省いた要素も、親が閉じるところで閉じる。
+    fn close_tag(&mut self, element: Element<'_>) {
+        self.end_pre_start();
+        if self.hidden > 0 {
+            self.hidden -= 1;
+            return;
+        }
+        let mut buffer = [0; NAME_BUFFER];
+        match lowercase(element.tag(), &mut buffer) {
+            b"i" => self.style = Style::Roman,
+            b"b" => self.weight = Weight::Normal,
+            b"small" => self.size = self.size.saturating_add(SMALL_STEP),
+            b"big" => self.size = self.size.saturating_sub(BIG_STEP),
+            b"p" => self.gap = self.gap.with_paragraph(),
+            b"sup" => self.superscript = self.superscript.saturating_sub(1),
+            b"h1" => {
                 if self.title {
                     self.gap = self.gap.with_line_break();
                 }
                 self.title = false;
             }
-            b"abbr" => self.abbr = true,
-            b"/abbr" => self.abbr = false,
-            // 第3章では行を変えるタグが少ないので、`<pre>` の前後で行を変える
-            b"pre" => {
-                self.gap = self.gap.with_line_break();
-                self.pre = Some(Pre::new());
-            }
+            b"abbr" => self.abbr = false,
             // `<pre>` の中だったときだけ、行を変える
-            b"/pre" if self.pre.take().is_some() => self.gap = self.gap.with_line_break(),
+            b"pre" if self.pre.take().is_some() => self.gap = self.gap.with_line_break(),
             _ => {}
+        }
+    }
+
+    /// `<pre>` の直後の改行を無視するのは、間にタグがないときだけ (練習問題 3-5)。
+    fn end_pre_start(&mut self) {
+        if let Some(pre) = &mut self.pre {
+            pre.at_start = false;
         }
     }
 
@@ -928,14 +963,6 @@ fn expand_tabs<'t>(line: &'t str, column: &mut usize) -> std::borrow::Cow<'t, st
     std::borrow::Cow::Owned(expanded)
 }
 
-/// HTML で空白として扱う文字 (空白・タブ・改行・改ページ・復帰)。
-///
-/// 本の `split()` と違い、改行しない空白 (U+00A0、`&nbsp;`) や全角の空白 (U+3000) は
-/// 文字として残す。
-fn is_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
-}
-
 /// 単語 `word` を `text` に足す。単語の中の空白 (「( a」のように、規則で折り返せない空白) は
 /// 1 つの空白にまとめる。
 fn push_collapsed(text: &mut String, word: &str) {
@@ -948,22 +975,31 @@ fn push_collapsed(text: &mut String, word: &str) {
     text.push_str(rest);
 }
 
-/// タグの名前。閉じタグは `/` も含む (`/p`)。属性と、空要素の終わりの `/` (`<br/>`) は除く。
-///
-/// 本はタグの中身全体と比べるので、`<br/>` や `<b class="x">` が効かない。
-/// HTML の正しい読み方は第4章で作る。
-fn tag_name(tag: &str) -> &str {
-    let name = tag.split(is_space).next().unwrap_or_default();
-    match name.strip_suffix('/') {
-        Some(stripped) if !stripped.is_empty() => stripped,
-        _ => name,
-    }
+/// 対応するタグの名前の、いちばん長い文字数 (`small`)。
+const NAME_BUFFER: usize = 5;
+
+/// タグの名前 `name` を小文字にして `buffer` に写す (大文字・小文字を区別せずに比べるため)。
+/// `buffer` に入らない長さの名前は、対応するタグではないので空を返す。
+fn lowercase<'b>(name: &str, buffer: &'b mut [u8; NAME_BUFFER]) -> &'b [u8] {
+    let Some(lower) = buffer.get_mut(..name.len()) else {
+        return &[];
+    };
+    lower.copy_from_slice(name.as_bytes());
+    lower.make_ascii_lowercase();
+    lower
+}
+
+/// 本と同じく、属性がちょうど `class="title"` の `<h1>` か (練習問題 3-1)。第3章と同じく、
+/// 属性を読まずにタグの文字のまま比べる (`class='title'` などは題名にしない)。
+fn is_title(element: Element<'_>) -> bool {
+    let mut attributes = element.raw().split_ascii_whitespace().skip(1);
+    attributes.next() == Some(r#"class="title""#) && attributes.next().is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lex::{lex, source};
+    use crate::html::{parse, source};
 
     /// テスト用の測り方。英数字は 1 em の半分、ほかの文字は 1 em の幅 (ソフトハイフンは幅なし)。
     /// アセントは 1 em の 3/4、ディセントは 1/4。
@@ -999,7 +1035,7 @@ mod tests {
     const LINE2: f32 = LINE1 + 20.0;
 
     fn lay(html: &str, width: f32) -> DisplayList {
-        layout(lex(html), &Fixed, width, Direction::Ltr)
+        layout(&parse(html), &Fixed, width, Direction::Ltr)
     }
 
     /// 並べた単語と、その左上。
@@ -1162,14 +1198,20 @@ mod tests {
     #[test]
     fn breaks_lines_at_br_and_end_of_paragraph() {
         // </p> では行を変えて VSTEP 空ける
-        let display_list = lay("a<br>b</p>c", WIDTH);
+        let display_list = lay("<p>a<br>b</p>c", WIDTH);
         assert_eq!(find(&display_list, "a").y, LINE1);
         assert_eq!(find(&display_list, "b").y, LINE2);
         assert_eq!(find(&display_list, "c").y, LINE2 + 20.0 + VSTEP);
         // 空の行は作らないので、<br> が続いても 1 回だけ行を変える (本と同じ)
         assert_eq!(find(&lay("a<br><br/><BR>b", WIDTH), "b").y, LINE2);
         // 段落の終わりが続くと、そのたびに VSTEP 空ける
-        assert_eq!(find(&lay("a</p></p>b", WIDTH), "b").y, LINE2 + VSTEP * 2.0);
+        assert_eq!(
+            find(&lay("<p><p>a</p></p>b", WIDTH), "b").y,
+            LINE2 + VSTEP * 2.0
+        );
+        // 閉じタグを省いた <p> も、親が閉じるところで閉じる。開いていない </p> は無視する
+        assert_eq!(find(&lay("<div><p>a</div>b", WIDTH), "b").y, LINE2 + VSTEP);
+        assert_eq!(find(&lay("a</p>b", WIDTH), "b").y, LINE1);
         // 行の最初に空白は入れない
         assert_eq!(find(&lay("a<br> b", WIDTH), "b").x, HSTEP);
     }
@@ -1189,25 +1231,26 @@ mod tests {
 
     #[test]
     fn aligns_lines_to_the_right_for_rtl() {
-        let display_list = layout(lex("ab cd<br>e"), &Fixed, 200.0, Direction::Rtl);
+        let display_list = layout(&parse("ab cd<br>e"), &Fixed, 200.0, Direction::Rtl);
         // 行の右端が、右端から HSTEP (200 - 13 = 187) に来る
         assert_eq!(find(&display_list, "ab").x, 187.0 - 40.0);
         assert_eq!(find(&display_list, "cd").x, 187.0 - 16.0);
         assert_eq!(find(&display_list, "e").x, 187.0 - 8.0);
         // 極端に狭い画面でも、左にははみ出さない
-        let display_list = layout(lex("abcdef"), &Fixed, 20.0, Direction::Rtl);
+        let display_list = layout(&parse("abcdef"), &Fixed, 20.0, Direction::Rtl);
         assert_eq!(find(&display_list, "abcdef").x, HSTEP);
     }
 
     #[test]
     fn relayout_gives_the_same_result_as_layout() {
-        let html = "<h1 class=\"title\">題名の行</h1><br>x<sup>2</sup> super&shy;cali&shy;fragilistic&shy;expi&shy;ali&shy;docious <abbr>Html5 abbr</abbr><pre>  pre\n\tline <b>x</b></pre> と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
+        let html = "<h1 class=\"title\">題名の行</h1><p>x<sup>2</sup> super&shy;cali&shy;fragilistic&shy;expi&shy;ali&shy;docious <abbr>Html5 abbr</abbr><pre>  pre\n\tline <b>x</b></pre> と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
             .repeat(20);
+        let tree = parse(&html);
         for direction in [Direction::Ltr, Direction::Rtl] {
-            let mut display_list = layout(lex(&html), &Fixed, WIDTH, direction);
+            let mut display_list = layout(&tree, &Fixed, WIDTH, direction);
             for width in [200.0, 50.0, WIDTH] {
                 relayout(&mut display_list, &Fixed, width, direction);
-                let expected = layout(lex(&html), &Fixed, width, direction);
+                let expected = layout(&tree, &Fixed, width, direction);
                 assert_eq!(words(&display_list), words(&expected));
                 assert_eq!(display_list.height(), expected.height());
             }
@@ -1220,12 +1263,12 @@ mod tests {
         // 1 行 (高さ 20) の下に VSTEP の余白
         assert_eq!(lay("a", WIDTH).height(), VSTEP + 20.0 + VSTEP);
         // 最後の段落の終わりの分も空ける
-        assert_eq!(lay("a</p>", WIDTH).height(), VSTEP + 20.0 + VSTEP * 2.0);
+        assert_eq!(lay("<p>a</p>", WIDTH).height(), VSTEP + 20.0 + VSTEP * 2.0);
     }
 
     #[test]
     fn view_source_keeps_lines() {
-        let display_list = layout(source("<p>a</p>\n<b>b</b>"), &Fixed, WIDTH, Direction::Ltr);
+        let display_list = layout(&source("<p>a</p>\n<b>b</b>"), &Fixed, WIDTH, Direction::Ltr);
         let line = |y| {
             display_list
                 .iter()
@@ -1268,7 +1311,7 @@ mod tests {
         assert_eq!(find(&display_list, "Text").x, HSTEP + 21.0);
         // タグの名前は大文字・小文字を区別しない。右に寄せるときも、題名は中央に寄せる
         let display_list = layout(
-            lex("<H1 class=\"title\">ab</H1>"),
+            &parse("<H1 class=\"title\">ab</H1>"),
             &Fixed,
             400.0,
             Direction::Rtl,
@@ -1286,6 +1329,8 @@ mod tests {
             "<h1>ab</h1>",
             "<h1 id=\"x\">ab</h1>",
             "<h1 class=\"title main\">ab</h1>",
+            "<h1 class='title'>ab</h1>",
+            "<h1 class=\"title\" id=\"x\">ab</h1>",
         ] {
             assert_eq!(find(&lay(html, 400.0), "ab").x, HSTEP, "{html}");
         }
@@ -1577,9 +1622,44 @@ mod tests {
 
     #[test]
     fn counts_words_in_abbr_and_pre() {
-        let display_list = lay("<abbr>Abc ß</abbr> <pre>x\n\n\ty</pre>", WIDTH);
+        let display_list = lay(
+            "<title>t</title><abbr>Abc ß</abbr> <script>s</script><pre>x\n\n\ty</pre>",
+            WIDTH,
+        );
         assert_eq!(display_list.items.capacity(), display_list.items.len());
         assert!(display_list.text.capacity() >= display_list.text.len());
+    }
+
+    #[test]
+    fn hides_head_script_and_style() {
+        let html = "<!doctype html><html><head><title>題名</title><style>p { color: red }</style>\
+                    <script>var x = 1;</script></head><body>a <script>if (a<b) {}</script>b\
+                    <STYLE>.c {}</STYLE> <noscript>c</noscript></body></html>";
+        assert_eq!(words_of(&lay(html, WIDTH)), ["a", "b", "c"]);
+        // <script> の中の `<` から開いた要素 (`<b && c>`) も、</script> で一緒に閉じるので、
+        // 後ろは表示する
+        assert_eq!(
+            words_of(&lay("<script>if (a<b && c>d) {}</script>e", WIDTH)),
+            ["e"]
+        );
+    }
+
+    #[test]
+    fn keeps_spaces_between_elements() {
+        // 要素の間の空白だけのテキストも、空白として残す
+        let display_list = lay("<p><b>a</b> <i>b</i></p>", WIDTH);
+        assert_eq!(find(&display_list, "b").x, HSTEP + 16.0);
+    }
+
+    #[test]
+    fn lays_out_deep_trees_without_recursion() {
+        // 閉じていない <b> が 5 万段の入れ子になっても、スタックはあふれない
+        let display_list = lay(&"<b>a".repeat(50_000), WIDTH);
+        assert_eq!(display_list.items().len(), 50_000);
+    }
+
+    fn words_of(display_list: &DisplayList) -> Vec<&str> {
+        display_list.iter().map(|(_, word)| word).collect()
     }
 
     #[test]
@@ -1598,13 +1678,9 @@ mod tests {
     }
 
     #[test]
-    fn extracts_tag_names() {
-        assert_eq!(tag_name("b"), "b");
-        assert_eq!(tag_name("/p"), "/p");
-        assert_eq!(tag_name("br/"), "br");
-        assert_eq!(tag_name("br /"), "br");
-        assert_eq!(tag_name("b class=\"x\""), "b");
-        assert_eq!(tag_name("/"), "/");
-        assert_eq!(tag_name(""), "");
+    fn lowercases_tag_names_that_fit() {
+        let mut buffer = [0; NAME_BUFFER];
+        assert_eq!(lowercase("SMALL", &mut buffer), b"small");
+        assert_eq!(lowercase("strong", &mut buffer), b"");
     }
 }
