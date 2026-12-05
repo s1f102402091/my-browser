@@ -181,6 +181,12 @@ impl DisplayItem {
         self.flags.has(Flags::CENTER)
     }
 
+    /// 単語の後ろ (行末) にハイフンを描くか (練習問題 3-3)。ソフトハイフンのところで折り返した
+    /// 行の、最後の単語だけ。
+    pub fn hyphenated(&self) -> bool {
+        self.flags.has(Flags::HYPHENATED)
+    }
+
     /// 行の高さを決めるときに使う、ベースラインから上端と下端までの距離。
     ///
     /// 上付き文字は、上端をふつうの文字 (`<sup>` の外のフォント) の上端にそろえ、行の高さも
@@ -213,7 +219,8 @@ fn outer(font: Font, depth: u8) -> Font {
 
 /// 項目の太さ・傾き・中央寄せの印と、上付き文字の深さ (1 バイト)。
 ///
-/// 下の 3 ビットが印、その上の 2 ビットが `<sup>` の深さ (0〜3。4 段より深い入れ子も 3 とする)。
+/// 下の 3 ビットが印、その上の 2 ビットが `<sup>` の深さ (0〜3。4 段より深い入れ子も 3 とする)、
+/// その上の 2 ビットがソフトハイフンの印 (練習問題 3-3)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Flags(u8);
 
@@ -223,6 +230,11 @@ impl Flags {
     /// 中央に寄せる題名の中 (練習問題 3-1)。
     const CENTER: u8 = 0b100;
     const SUPERSCRIPT_SHIFT: u32 = 3;
+    /// 単語がソフトハイフン (U+00AD) で終わる (後ろで折り返すなら、ハイフンを描く)。
+    const SOFT_HYPHEN: u8 = 0b010_0000;
+    /// ソフトハイフンのところで折り返したので、行末にハイフンを描く。ウィンドウの幅で変わるので、
+    /// 並べるたびに付け直す。
+    const HYPHENATED: u8 = 0b100_0000;
     /// 数えられる `<sup>` の深さ。
     const MAX_SUPERSCRIPT: u8 = 3;
 
@@ -231,7 +243,11 @@ impl Flags {
     }
 
     fn with(self, flag: u8, on: bool) -> Self {
-        if on { Self(self.0 | flag) } else { self }
+        if on {
+            Self(self.0 | flag)
+        } else {
+            Self(self.0 & !flag)
+        }
     }
 
     fn superscript(self) -> u8 {
@@ -384,8 +400,7 @@ pub fn relayout<M: Measure>(
     } = display_list;
     let mut lines = Lines::new(measure, width, direction);
     for i in 0..items.len() {
-        let word = word(text, items, i);
-        lines.place(items, i, word);
+        lines.place(text, items, i);
     }
     *height = lines.finish(items, *end);
 }
@@ -510,6 +525,7 @@ impl<'m, M: Measure> Layout<'m, M> {
             .with(Flags::BOLD, font.weight == Weight::Bold)
             .with(Flags::ITALIC, font.style == Style::Italic)
             .with(Flags::CENTER, self.title)
+            .with(Flags::SOFT_HYPHEN, word.ends_with(SOFT_HYPHEN))
             .with_superscript(self.superscript);
         items.push(DisplayItem {
             x: 0.0,
@@ -520,7 +536,7 @@ impl<'m, M: Measure> Layout<'m, M> {
             gap: std::mem::take(&mut self.gap),
         });
         let i = items.len() - 1;
-        self.lines.place(items, i, &text[start as usize..]);
+        self.lines.place(text, items, i);
     }
 
     /// 今の太さ・傾き・大きさのフォント (本の `get_font(self.size, self.weight, self.style)`)。
@@ -575,27 +591,82 @@ impl<'m, M: Measure> Lines<'m, M> {
         }
     }
 
-    /// `items[i]` の単語 `word` を今の行に置く。右端を超えるなら、次の行に送る (本の `word`)。
-    /// 縦の位置は、行が終わったとき (`flush`) に決める。
-    fn place(&mut self, items: &mut [DisplayItem], i: usize, word: &str) {
+    /// `items[i]` の単語を今の行に置く。右端を超えるなら、次の行に送る (本の `word`)。
+    /// 縦の位置は、行が終わったとき (`flush`) に決める。`text` は描画の一覧の単語の文字。
+    fn place(&mut self, text: &str, items: &mut [DisplayItem], i: usize) {
         let (font, gap) = (items[i].font(), items[i].gap);
+        // 前に並べたときのハイフンの印は消す (行末に来たら、`wrap` で付け直す)
+        items[i].flags = items[i].flags.with(Flags::HYPHENATED, false);
         if gap.line_break() {
             self.flush(items, i);
         }
         self.cursor_y += VSTEP * f32::from(gap.paragraphs());
-        let w = self.measure.measure(word, font);
+        let w = self.measure.measure(word(text, items, i), font);
         let mut x = self.cursor_x;
         // 空白の幅は、本と同じく前の単語のフォントで測る。行の最初には空白を入れない
         if gap.space() && i > self.line_start {
             x += self.measure.measure(" ", items[i - 1].font());
         }
-        if x + w > self.width - HSTEP {
-            self.flush(items, i);
+        // ソフトハイフンまで戻って単語を次の行に移したときは (`wrap`)、そのあとに続けても
+        // 入らないことがあるので、行の最初に来るまで折り返しを繰り返す。`wrap` のたびに行の
+        // 始まりは後ろに進むので、必ず終わる
+        while x + w > self.width - HSTEP && self.line_start < i {
+            self.wrap(text, items, i);
             x = self.cursor_x;
         }
         items[i].x = x;
         self.cursor_x = x + w;
         self.line_right = self.cursor_x;
+    }
+
+    /// `items[i]` が今の行に入らないので、行を終えて次の行に移る。
+    ///
+    /// ふつうは `items[i]` の前で行を終える。ソフトハイフンのところで終えるときは、行末に
+    /// ハイフンを描く (練習問題 3-3)。ハイフンが右端に入らなければ、1 つ前のソフトハイフンまで
+    /// 戻って行を終え、そこから後ろの単語を次の行に移す。どこまで戻っても入らないときは、
+    /// ハイフンがはみ出すのを許して `items[i]` の前で終える。
+    fn wrap(&mut self, text: &str, items: &mut [DisplayItem], i: usize) {
+        let measure = self.measure;
+        let limit = self.width - HSTEP;
+        let right = |items: &[DisplayItem], k: usize| {
+            items[k].x + measure.measure(word(text, items, k), items[k].font())
+        };
+        let hyphen = |items: &[DisplayItem], k: usize| measure.measure("-", items[k].font());
+        // 行を終える位置 (この項目から次の行に移す)
+        let mut end = i;
+        while end > self.line_start && continues_after_soft_hyphen(items, end) {
+            let last = end - 1;
+            if right(items, last) + hyphen(items, last) <= limit {
+                break;
+            }
+            end = last;
+        }
+        if end == self.line_start {
+            end = i;
+        }
+        if end > self.line_start {
+            let last = end - 1;
+            self.line_right = right(items, last);
+            if continues_after_soft_hyphen(items, end) {
+                items[last].flags = items[last].flags.with(Flags::HYPHENATED, true);
+                self.line_right += hyphen(items, last);
+            }
+        }
+        let moved = items.get(end).map(|item| item.x);
+        let old_right = self.cursor_x;
+        self.flush(items, end);
+        // 戻った分の単語 (ソフトハイフンでつながっているので、間に空白はない) を、新しい行の
+        // 左端からに移す
+        if end < i
+            && let Some(moved) = moved
+        {
+            let shift = self.cursor_x - moved;
+            for item in &mut items[end..i] {
+                item.x += shift;
+            }
+            self.cursor_x = old_right + shift;
+            self.line_right = self.cursor_x;
+        }
     }
 
     /// 今の行 (`items[self.line_start..end]`) の単語を、同じベースラインにそろえて置き、
@@ -647,6 +718,19 @@ impl<'m, M: Measure> Lines<'m, M> {
     }
 }
 
+/// ソフトハイフン (U+00AD、`&shy;`。練習問題 3-3)。
+const SOFT_HYPHEN: char = '\u{AD}';
+
+/// `items[i]` が、前の単語の末尾のソフトハイフンに空白なしで続いているか (その間で折り返すなら、
+/// 行末にハイフンを描く)。ソフトハイフンのすぐ後ろに空白があったり、`<br>` などで行を変えたり
+/// するときは、ハイフンを描かない。
+fn continues_after_soft_hyphen(items: &[DisplayItem], i: usize) -> bool {
+    i > 0
+        && items[i - 1].flags.has(Flags::SOFT_HYPHEN)
+        && !items[i].gap.space()
+        && !items[i].gap.line_break()
+}
+
 /// HTML で空白として扱う文字 (空白・タブ・改行・改ページ・復帰)。
 ///
 /// 本の `split()` と違い、改行しない空白 (U+00A0、`&nbsp;`) や全角の空白 (U+3000) は
@@ -684,7 +768,7 @@ mod tests {
     use super::*;
     use crate::lex::{lex, source};
 
-    /// テスト用の測り方。英数字は 1 em の半分、ほかの文字は 1 em の幅。
+    /// テスト用の測り方。英数字は 1 em の半分、ほかの文字は 1 em の幅 (ソフトハイフンは幅なし)。
     /// アセントは 1 em の 3/4、ディセントは 1/4。
     struct Fixed;
 
@@ -692,6 +776,7 @@ mod tests {
         fn measure(&self, text: &str, font: Font) -> f32 {
             let em = font.pixels();
             text.chars()
+                .filter(|&c| c != SOFT_HYPHEN)
                 .map(|c| if c.is_ascii() { em / 2.0 } else { em })
                 .sum()
         }
@@ -918,7 +1003,7 @@ mod tests {
 
     #[test]
     fn relayout_gives_the_same_result_as_layout() {
-        let html = "<h1 class=\"title\">題名の行</h1><br>x<sup>2</sup>と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
+        let html = "<h1 class=\"title\">題名の行</h1><br>x<sup>2</sup> super&shy;cali&shy;fragilistic&shy;expi&shy;ali&shy;docious と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
             .repeat(20);
         for direction in [Direction::Ltr, Direction::Rtl] {
             let mut display_list = layout(lex(&html), &Fixed, WIDTH, direction);
@@ -1058,6 +1143,106 @@ mod tests {
         assert!(flags.has(Flags::BOLD) && flags.has(Flags::CENTER) && !flags.has(Flags::ITALIC));
         assert_eq!(flags.superscript(), Flags::MAX_SUPERSCRIPT);
         assert_eq!(Flags::default().with_superscript(2).superscript(), 2);
+    }
+
+    /// 単語と、行末にハイフンを描くか。
+    fn hyphens(display_list: &DisplayList) -> Vec<(f32, f32, &str, bool)> {
+        display_list
+            .iter()
+            .map(|(item, word)| (item.x, item.y, word, item.hyphenated()))
+            .collect()
+    }
+
+    #[test]
+    fn hides_soft_hyphens_inside_lines() {
+        // 折り返さないところのソフトハイフンは、幅を取らず、ハイフンも描かない
+        assert_eq!(
+            hyphens(&lay("super&shy;cali", WIDTH)),
+            [
+                (HSTEP, LINE1, "super\u{AD}", false),
+                (HSTEP + 40.0, LINE1, "cali", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn breaks_at_soft_hyphen_with_hyphen() {
+        // "supercalifragilistic" は 160、"expialidocious" は 112。幅 250 (右端 237) では 285 で
+        // 入らないので、ソフトハイフンのところで折り返し、行末 (173 + 8) にハイフンを描く
+        let html = "supercalifragilistic&shy;expialidocious";
+        assert_eq!(
+            hyphens(&lay(html, 250.0)),
+            [
+                (HSTEP, LINE1, "supercalifragilistic\u{AD}", true),
+                (HSTEP, LINE2, "expialidocious", false)
+            ]
+        );
+        // 入るなら折り返さない
+        assert!(
+            hyphens(&lay(html, 300.0))
+                .iter()
+                .all(|&(.., hyphen)| !hyphen)
+        );
+    }
+
+    #[test]
+    fn backs_up_when_hyphen_does_not_fit() {
+        // 幅 93 (右端 80)。"aaaa" "bbbb" (77 まで) の後ろのハイフン (85 まで) は入らないので、
+        // 1 つ前のソフトハイフン ("aaaa" の後ろ、53 まで) で折り返す
+        assert_eq!(
+            hyphens(&lay("aaaa&shy;bbbb&shy;cccc", 93.0)),
+            [
+                (HSTEP, LINE1, "aaaa\u{AD}", true),
+                (HSTEP, LINE2, "bbbb\u{AD}", false),
+                (HSTEP + 32.0, LINE2, "cccc", false)
+            ]
+        );
+        // 戻って移した単語のあとに続けても入らないときは、もう一度折り返す。幅 93 で "bbbb" の
+        // 後ろのハイフンは入らないので "bbbb" を次の行に移し、"cccccccc" (64) はその後ろ
+        // (45 から 109) に入らないので、"bbbb" の後ろで折り返す
+        assert_eq!(
+            hyphens(&lay("aaaa&shy;bbbb&shy;cccccccc", 93.0)),
+            [
+                (HSTEP, LINE1, "aaaa\u{AD}", true),
+                (HSTEP, LINE2, "bbbb\u{AD}", true),
+                (HSTEP, LINE2 + 20.0, "cccccccc", false)
+            ]
+        );
+        // どこまで戻っても入らないときは、ハイフンがはみ出すのを許して折り返す
+        assert_eq!(
+            hyphens(&lay("aaaa&shy;bbbb", 50.0)),
+            [
+                (HSTEP, LINE1, "aaaa\u{AD}", true),
+                (HSTEP, LINE2, "bbbb", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn draws_no_hyphen_at_spaces_or_breaks() {
+        // ソフトハイフンのすぐ後ろに空白があれば、空白のところで折り返すのでハイフンは描かない
+        let display_list = lay("aaaa&shy; bbbb", 93.0);
+        assert_eq!(find(&display_list, "bbbb").y, LINE2);
+        assert!(!find(&display_list, "aaaa\u{AD}").hyphenated());
+        // <br> で行を変えたときも描かない
+        let display_list = lay("aaaa&shy;<br>bbbb", WIDTH);
+        assert!(!find(&display_list, "aaaa\u{AD}").hyphenated());
+    }
+
+    #[test]
+    fn counts_hyphen_in_line_width_when_centering() {
+        // 題名の 1 行目は "aaaa" とハイフンで、右端は 45 + 8 = 53。(93 - 13 - 53) / 2 ずらす
+        let display_list = lay("<h1 class=\"title\">aaaa&shy;bbbb&shy;cccc</h1>", 93.0);
+        assert_eq!(find(&display_list, "aaaa\u{AD}").x, HSTEP + 13.5);
+    }
+
+    #[test]
+    fn relayout_clears_old_hyphens() {
+        let html = "super&shy;cali&shy;fragilistic";
+        let mut display_list = lay(html, 100.0);
+        assert!(display_list.iter().any(|(item, _)| item.hyphenated()));
+        relayout(&mut display_list, &Fixed, WIDTH, Direction::Ltr);
+        assert!(display_list.iter().all(|(item, _)| !item.hyphenated()));
     }
 
     #[test]
