@@ -73,6 +73,8 @@ pub struct Font {
     pub size: u8,
     pub weight: Weight,
     pub style: Style,
+    /// 等幅のフォントで描くか (`<pre>` の中。練習問題 3-5)。
+    pub monospace: bool,
 }
 
 impl Font {
@@ -168,6 +170,7 @@ impl DisplayItem {
             } else {
                 Style::Roman
             },
+            monospace: self.flags.has(Flags::MONOSPACE),
         }
     }
 
@@ -220,7 +223,8 @@ fn outer(font: Font, depth: u8) -> Font {
 /// 項目の太さ・傾き・中央寄せの印と、上付き文字の深さ (1 バイト)。
 ///
 /// 下の 3 ビットが印、その上の 2 ビットが `<sup>` の深さ (0〜3。4 段より深い入れ子も 3 とする)、
-/// その上の 2 ビットがソフトハイフンの印 (練習問題 3-3)。
+/// その上の 2 ビットがソフトハイフンの印 (練習問題 3-3)、最上位のビットが等幅のフォントの印
+/// (練習問題 3-5)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Flags(u8);
 
@@ -235,6 +239,8 @@ impl Flags {
     /// ソフトハイフンのところで折り返したので、行末にハイフンを描く。ウィンドウの幅で変わるので、
     /// 並べるたびに付け直す。
     const HYPHENATED: u8 = 0b100_0000;
+    /// `<pre>` の中なので、等幅のフォントで描く (練習問題 3-5)。
+    const MONOSPACE: u8 = 0b1000_0000;
     /// 数えられる `<sup>` の深さ。
     const MAX_SUPERSCRIPT: u8 = 3;
 
@@ -274,14 +280,18 @@ fn word<'t>(text: &'t str, items: &[DisplayItem], i: usize) -> &'t str {
 /// 単語の前にあった区切り。並べ直すときにも同じところで空白を入れ、行を変えるために持つ。
 ///
 /// 項目を 16 バイトに収めるため、1 バイトに詰める。最下位のビットが空白、次のビットが改行
-/// (`<br>` か `</p>`)、残りの 6 ビットが段落の終わり (`</p>`) の数。
+/// (`<br>` か `</p>`)、その次が「ここでは折り返さない」の印、残りの 5 ビットが段落の終わり
+/// (`</p>`) の数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Gap(u8);
 
 impl Gap {
-    const SPACE: u8 = 0b01;
-    const LINE_BREAK: u8 = 0b10;
-    const PARAGRAPH_SHIFT: u32 = 2;
+    const SPACE: u8 = 0b001;
+    const LINE_BREAK: u8 = 0b010;
+    /// 前の単語との間では折り返さない (スモールキャップで分けた単語の途中や、`<pre>` の行の途中。
+    /// 練習問題 3-4・3-5)。
+    const NO_BREAK: u8 = 0b100;
+    const PARAGRAPH_SHIFT: u32 = 3;
     /// 数えられる段落の終わりの数。これより多く続いても、空ける間隔は増やさない。
     const MAX_PARAGRAPHS: u8 = u8::MAX >> Self::PARAGRAPH_SHIFT;
 
@@ -305,6 +315,14 @@ impl Gap {
         Self(self.0 | Self::LINE_BREAK)
     }
 
+    fn no_break(self) -> bool {
+        self.0 & Self::NO_BREAK != 0
+    }
+
+    fn with_no_break(self) -> Self {
+        Self(self.0 | Self::NO_BREAK)
+    }
+
     /// 段落の終わり (`</p>`) を足す。本と同じく、行を変えてから `VSTEP` だけ空ける。
     fn with_paragraph(self) -> Self {
         let count = (self.paragraphs() + 1).min(Self::MAX_PARAGRAPHS);
@@ -312,7 +330,7 @@ impl Gap {
     }
 
     fn with_paragraphs(self, count: u8) -> Self {
-        let flags = self.0 & (Self::SPACE | Self::LINE_BREAK);
+        let flags = self.0 & (Self::SPACE | Self::LINE_BREAK | Self::NO_BREAK);
         Self(flags | count << Self::PARAGRAPH_SHIFT)
     }
 }
@@ -323,37 +341,36 @@ impl Gap {
 ///
 /// トークンは 2 回読む。1 回目で単語の数と文字の量を数え、その大きさの領域を一度で確保してから、
 /// 2 回目で並べる (伸ばしながら足すと、最大で 2 倍近い領域を使うため。第2章と同じ考え方)。
-/// トークンの列 (`lex` の戻り値) は本文を指す位置を持つだけなので、写しても安い。
+/// 1 回目もタグの状態を含めて同じ `Layout` で読むので、`<abbr>` や `<pre>` で単語の分け方が
+/// 変わっても数が合う。トークンの列 (`lex` の戻り値) は本文を指す位置を持つだけなので、写しても安い。
 pub fn layout<'a, M: Measure>(
     tokens: impl IntoIterator<Item = Token<'a>> + Clone,
     measure: &M,
     width: f32,
     direction: Direction,
 ) -> DisplayList {
-    let (words, bytes) = count_words(tokens.clone());
+    let mut counter = Layout::new(measure, width, direction);
+    counter.count = Some(Count::default());
+    for token in tokens.clone() {
+        counter.token(&token);
+    }
+    let count = counter.count.unwrap_or_default();
     let mut layout = Layout::new(measure, width, direction);
-    layout.display_list.items.reserve_exact(words);
-    layout.display_list.text.reserve_exact(bytes);
+    layout.display_list.items.reserve_exact(count.words);
+    layout.display_list.text.reserve_exact(count.bytes);
     for token in tokens {
         layout.token(&token);
     }
     layout.finish()
 }
 
-/// トークンの中の単語の数と、単語の文字のバイト数 (`Layout` と同じ分け方で数える)。
+/// 1 回目に数える、単語の数と、単語の文字のバイト数。
 ///
-/// 単語の中の空白をまとめる分 (`push_collapsed`) は数えないので、バイト数は多めになりうる。
-fn count_words<'a>(tokens: impl IntoIterator<Item = Token<'a>>) -> (usize, usize) {
-    let (mut words, mut bytes) = (0, 0);
-    for token in tokens {
-        if let Token::Text(text) = token {
-            for segment in segments(&text).filter(|segment| !segment.word.is_empty()) {
-                words += 1;
-                bytes += segment.word.len();
-            }
-        }
-    }
-    (words, bytes)
+/// 単語の中の空白をまとめる分 (`push_collapsed`) は差し引かないので、バイト数は多めになりうる。
+#[derive(Debug, Clone, Copy, Default)]
+struct Count {
+    words: usize,
+    bytes: usize,
 }
 
 /// テキストを、折り返せる位置で区切った 1 区間。
@@ -418,9 +435,43 @@ struct Layout<'m, M> {
     superscript: u32,
     /// `<h1 class="title">` の中か (練習問題 3-1)。
     title: bool,
+    /// `<abbr>` の中か (練習問題 3-4)。
+    abbr: bool,
+    /// `<pre>` の中の状態 (練習問題 3-5)。`<pre>` の外なら `None`。
+    pre: Option<Pre>,
     /// 次の単語の前にある区切り。
     gap: Gap,
+    /// 単語を並べずに数えるだけのとき (`layout` の 1 回目) の数。
+    count: Option<Count>,
 }
+
+/// `<pre>` の中の状態 (練習問題 3-5)。
+#[derive(Debug, Clone, Copy)]
+struct Pre {
+    /// `<pre>` の直後で、まだ何も読んでいない (直後の改行は 1 つだけ無視する。HTML の決まり)。
+    at_start: bool,
+    /// 今の行に、まだ単語を置いていない (空行は、空の単語を置いて 1 行分空ける)。
+    line_empty: bool,
+    /// 今の行の、何文字目まで来たか (タブを次の 8 の倍数の位置まで空白で埋めるため)。
+    column: usize,
+}
+
+impl Pre {
+    fn new() -> Self {
+        Self {
+            at_start: true,
+            line_empty: true,
+            column: 0,
+        }
+    }
+}
+
+/// タブを空白で埋める間隔 (`<pre>` の中。ブラウザの既定の `tab-size: 8` と同じ)。
+const TAB_SIZE: usize = 8;
+
+/// スモールキャップの小文字を描く大きさの割合 (練習問題 3-4)。Chrome が、フォントにスモールキャップが
+/// ないときに使う割合と同じ。
+const SMALL_CAPS_PERCENT: i32 = 70;
 
 impl<'m, M: Measure> Layout<'m, M> {
     fn new(measure: &'m M, width: f32, direction: Direction) -> Self {
@@ -432,13 +483,17 @@ impl<'m, M: Measure> Layout<'m, M> {
             size: BASE_SIZE,
             superscript: 0,
             title: false,
+            abbr: false,
+            pre: None,
             gap: Gap::default(),
+            count: None,
         }
     }
 
     /// トークンを 1 つ読む (本の `Layout.token`)。
     fn token(&mut self, token: &Token<'_>) {
         match token {
+            Token::Text(text) if self.pre.is_some() => self.preformatted(text),
             Token::Text(text) => {
                 for segment in segments(text) {
                     self.segment(&segment);
@@ -450,10 +505,14 @@ impl<'m, M: Measure> Layout<'m, M> {
 
     /// タグで、文字の太さ・傾き・大きさを変えたり、行を変えたりする。
     ///
-    /// 対応するのは本と同じタグと、練習問題の `<h1 class="title">` と `<sup>` だけ。
+    /// 対応するのは本と同じタグと、練習問題の `<h1 class="title">`・`<sup>`・`<abbr>`・`<pre>` だけ。
     /// ほかのタグ (`<p>` など) は無視する。
     fn tag(&mut self, tag: &str) {
         let name = tag_name(tag);
+        // `<pre>` の直後の改行を無視するのは、間にタグがないときだけ
+        if let Some(pre) = &mut self.pre {
+            pre.at_start = false;
+        }
         // 大文字・小文字を区別せずに比べる。対応するタグの名前は 6 文字まで
         let mut buffer = [0; 6];
         let Some(lower) = buffer.get_mut(..name.len()) else {
@@ -489,6 +548,15 @@ impl<'m, M: Measure> Layout<'m, M> {
                 }
                 self.title = false;
             }
+            b"abbr" => self.abbr = true,
+            b"/abbr" => self.abbr = false,
+            // 第3章では行を変えるタグが少ないので、`<pre>` の前後で行を変える
+            b"pre" => {
+                self.gap = self.gap.with_line_break();
+                self.pre = Some(Pre::new());
+            }
+            // `<pre>` の中だったときだけ、行を変える
+            b"/pre" if self.pre.take().is_some() => self.gap = self.gap.with_line_break(),
             _ => {}
         }
     }
@@ -511,21 +579,109 @@ impl<'m, M: Measure> Layout<'m, M> {
         }
     }
 
+    /// `<pre>` の中のテキストを読む (練習問題 3-5)。空白はまとめずに残し、改行で行を変える。
+    /// 行の途中では折り返さない。
+    fn preformatted(&mut self, text: &str) {
+        let Some(mut pre) = self.pre else {
+            return;
+        };
+        let mut text = text;
+        if pre.at_start {
+            pre.at_start = false;
+            text = text
+                .strip_prefix("\r\n")
+                .or_else(|| text.strip_prefix('\n'))
+                .unwrap_or(text);
+        }
+        for (n, line) in text.split('\n').enumerate() {
+            if n > 0 {
+                // 空行は、空の単語を置いて 1 行分空ける (改行が続いても `flush` は空けないため)
+                if pre.line_empty {
+                    self.pre = Some(pre);
+                    self.word("");
+                }
+                self.gap = self.gap.with_line_break();
+                pre.line_empty = true;
+                pre.column = 0;
+            }
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            let line = expand_tabs(line, &mut pre.column);
+            if !pre.line_empty {
+                self.gap = self.gap.with_no_break();
+            }
+            pre.line_empty = false;
+            self.pre = Some(pre);
+            self.word(&line);
+        }
+        self.pre = Some(pre);
+    }
+
     /// 単語を一覧に足して、行に並べる (本の `Layout.word`)。
+    ///
+    /// `<abbr>` の中では、小文字の部分を、小さい太字の大文字のスモールキャップにする
+    /// (練習問題 3-4)。小文字の部分とそれ以外を別の項目にし、その間では折り返さない。
     fn word(&mut self, word: &str) {
+        // 空の単語 (`<pre>` の空行) は、分けずにそのまま置く
+        if !self.abbr || word.is_empty() {
+            self.push_word(word, self.font());
+            return;
+        }
         let font = self.font();
+        let small = Font {
+            size: shrink(font.size, SMALL_CAPS_PERCENT),
+            weight: Weight::Bold,
+            ..font
+        };
+        let mut rest = word;
+        let mut first = true;
+        while let Some(c) = rest.chars().next() {
+            let lower = c.is_lowercase();
+            let end = rest
+                .find(|c: char| c.is_lowercase() != lower)
+                .unwrap_or(rest.len());
+            let (run, after) = rest.split_at(end);
+            if !first {
+                self.gap = self.gap.with_no_break();
+            }
+            first = false;
+            if lower {
+                self.push_word(&run.to_uppercase(), small);
+            } else {
+                self.push_word(run, font);
+            }
+            rest = after;
+        }
+    }
+
+    /// 単語 `word` をフォント `font` の項目にして一覧に足し、行に並べる。
+    fn push_word(&mut self, word: &str, font: Font) {
+        let gap = std::mem::take(&mut self.gap);
+        if let Some(count) = &mut self.count {
+            count.words += 1;
+            count.bytes += word.len();
+            return;
+        }
         let DisplayList { text, items, .. } = &mut self.display_list;
         // 項目の始まりは 4 バイトで持つので、4 GiB を超えた先の単語は並べない
         // (本文は 32 MiB までなので、ふつうは起こらない)
         let Ok(start) = u32::try_from(text.len()) else {
             return;
         };
-        push_collapsed(text, word);
+        // `<pre>` の中の空白はまとめない (練習問題 3-5)
+        if font.monospace {
+            text.push_str(word);
+        } else {
+            push_collapsed(text, word);
+        }
         let flags = Flags::default()
             .with(Flags::BOLD, font.weight == Weight::Bold)
             .with(Flags::ITALIC, font.style == Style::Italic)
             .with(Flags::CENTER, self.title)
             .with(Flags::SOFT_HYPHEN, word.ends_with(SOFT_HYPHEN))
+            .with(Flags::MONOSPACE, font.monospace)
             .with_superscript(self.superscript);
         items.push(DisplayItem {
             x: 0.0,
@@ -533,7 +689,7 @@ impl<'m, M: Measure> Layout<'m, M> {
             start,
             size: font.size,
             flags,
-            gap: std::mem::take(&mut self.gap),
+            gap,
         });
         let i = items.len() - 1;
         self.lines.place(text, items, i);
@@ -552,6 +708,7 @@ impl<'m, M: Measure> Layout<'m, M> {
             size: u8::try_from(size).expect("u8 の範囲に収めた"),
             weight: self.weight,
             style: self.style,
+            monospace: self.pre.is_some(),
         }
     }
 
@@ -610,8 +767,11 @@ impl<'m, M: Measure> Lines<'m, M> {
         // ソフトハイフンまで戻って単語を次の行に移したときは (`wrap`)、そのあとに続けても
         // 入らないことがあるので、行の最初に来るまで折り返しを繰り返す。`wrap` のたびに行の
         // 始まりは後ろに進むので、必ず終わる
+        // 折り返せる位置が行の中にないとき (`<pre>` の行や、スモールキャップの単語) は、はみ出したまま置く
         while x + w > self.width - HSTEP && self.line_start < i {
-            self.wrap(text, items, i);
+            if !self.wrap(text, items, i) {
+                break;
+            }
             x = self.cursor_x;
         }
         items[i].x = x;
@@ -625,7 +785,10 @@ impl<'m, M: Measure> Lines<'m, M> {
     /// ハイフンを描く (練習問題 3-3)。ハイフンが右端に入らなければ、1 つ前のソフトハイフンまで
     /// 戻って行を終え、そこから後ろの単語を次の行に移す。どこまで戻っても入らないときは、
     /// ハイフンがはみ出すのを許して `items[i]` の前で終える。
-    fn wrap(&mut self, text: &str, items: &mut [DisplayItem], i: usize) {
+    ///
+    /// 折り返さない印 (`Gap::NO_BREAK`。練習問題 3-4・3-5) のある単語の前では行を終えず、さらに
+    /// 前に戻る。行の中に終えられる位置がなければ、何もせずに `false` を返す。
+    fn wrap(&mut self, text: &str, items: &mut [DisplayItem], i: usize) -> bool {
         let measure = self.measure;
         let limit = self.width - HSTEP;
         let right = |items: &[DisplayItem], k: usize| {
@@ -634,14 +797,19 @@ impl<'m, M: Measure> Lines<'m, M> {
         let hyphen = |items: &[DisplayItem], k: usize| measure.measure("-", items[k].font());
         // 行を終える位置 (この項目から次の行に移す)
         let mut end = i;
-        while end > self.line_start && continues_after_soft_hyphen(items, end) {
+        while end > self.line_start {
             let last = end - 1;
-            if right(items, last) + hyphen(items, last) <= limit {
+            let hyphen_overflows = continues_after_soft_hyphen(items, end)
+                && right(items, last) + hyphen(items, last) > limit;
+            if !items[end].gap.no_break() && !hyphen_overflows {
                 break;
             }
             end = last;
         }
         if end == self.line_start {
+            if items[i].gap.no_break() {
+                return false;
+            }
             end = i;
         }
         if end > self.line_start {
@@ -655,8 +823,8 @@ impl<'m, M: Measure> Lines<'m, M> {
         let moved = items.get(end).map(|item| item.x);
         let old_right = self.cursor_x;
         self.flush(items, end);
-        // 戻った分の単語 (ソフトハイフンでつながっているので、間に空白はない) を、新しい行の
-        // 左端からに移す
+        // 戻った分の単語 (ソフトハイフンか折り返さない印でつながっているので、間に空白はない) を、
+        // 新しい行の左端からに移す
         if end < i
             && let Some(moved) = moved
         {
@@ -667,6 +835,7 @@ impl<'m, M: Measure> Lines<'m, M> {
             self.cursor_x = old_right + shift;
             self.line_right = self.cursor_x;
         }
+        true
     }
 
     /// 今の行 (`items[self.line_start..end]`) の単語を、同じベースラインにそろえて置き、
@@ -729,6 +898,34 @@ fn continues_after_soft_hyphen(items: &[DisplayItem], i: usize) -> bool {
         && items[i - 1].flags.has(Flags::SOFT_HYPHEN)
         && !items[i].gap.space()
         && !items[i].gap.line_break()
+}
+
+/// 大きさ `size` (ポイント) を `percent` % にする (端数は切り捨て、1 ポイント未満にはしない)。
+fn shrink(size: u8, percent: i32) -> u8 {
+    let size = (i32::from(size) * percent / 100).max(i32::from(MIN_SIZE));
+    u8::try_from(size).expect("元の大きさより小さい")
+}
+
+/// `<pre>` の 1 行の一部 `line` のタブを、次の `TAB_SIZE` の倍数の位置まで空白で埋める
+/// (練習問題 3-5)。`column` は行の何文字目まで来たかで、`line` の分だけ進める。
+/// 全角の文字も 1 文字と数える。タブがなければ借用のまま返す。
+fn expand_tabs<'t>(line: &'t str, column: &mut usize) -> std::borrow::Cow<'t, str> {
+    if !line.contains('\t') {
+        *column += line.chars().count();
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut expanded = String::with_capacity(line.len() + TAB_SIZE);
+    for c in line.chars() {
+        if c == '\t' {
+            let spaces = TAB_SIZE - *column % TAB_SIZE;
+            expanded.extend(std::iter::repeat_n(' ', spaces));
+            *column += spaces;
+        } else {
+            expanded.push(c);
+            *column += 1;
+        }
+    }
+    std::borrow::Cow::Owned(expanded)
 }
 
 /// HTML で空白として扱う文字 (空白・タブ・改行・改ページ・復帰)。
@@ -794,6 +991,7 @@ mod tests {
         size: 12,
         weight: Weight::Normal,
         style: Style::Roman,
+        monospace: false,
     };
 
     /// 本文のフォントの 1 行目と 2 行目の上端 (y)。行の高さは (12 + 4) × 1.25 = 20。
@@ -1003,7 +1201,7 @@ mod tests {
 
     #[test]
     fn relayout_gives_the_same_result_as_layout() {
-        let html = "<h1 class=\"title\">題名の行</h1><br>x<sup>2</sup> super&shy;cali&shy;fragilistic&shy;expi&shy;ali&shy;docious と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
+        let html = "<h1 class=\"title\">題名の行</h1><br>x<sup>2</sup> super&shy;cali&shy;fragilistic&shy;expi&shy;ali&shy;docious <abbr>Html5 abbr</abbr><pre>  pre\n\tline <b>x</b></pre> と日本語の<b>テキスト</b>と text、<i>italic</i> <big>大きな</big>字。<br>\n</p>"
             .repeat(20);
         for direction in [Direction::Ltr, Direction::Rtl] {
             let mut display_list = layout(lex(&html), &Fixed, WIDTH, direction);
@@ -1243,6 +1441,145 @@ mod tests {
         assert!(display_list.iter().any(|(item, _)| item.hyphenated()));
         relayout(&mut display_list, &Fixed, WIDTH, Direction::Ltr);
         assert!(display_list.iter().all(|(item, _)| !item.hyphenated()));
+    }
+
+    /// スモールキャップの小文字のフォント (12 ポイントの 70% で 8 ポイント、太字)。
+    const SMALL_CAPS: Font = Font {
+        size: 8,
+        weight: Weight::Bold,
+        ..NORMAL
+    };
+
+    /// `<pre>` の中のフォント。
+    const MONOSPACE: Font = Font {
+        monospace: true,
+        ..NORMAL
+    };
+
+    #[test]
+    fn draws_small_caps_in_abbr() {
+        let display_list = lay("<abbr>Html5</abbr> x", WIDTH);
+        let fonts: Vec<_> = display_list
+            .iter()
+            .map(|(item, word)| (word, item.font()))
+            .collect();
+        assert_eq!(
+            fonts,
+            [
+                ("H", NORMAL),
+                ("TML", SMALL_CAPS),
+                ("5", NORMAL),
+                ("x", NORMAL)
+            ]
+        );
+        // 分けた単語の間には空白を入れない
+        let (h, tml) = (find(&display_list, "H"), find(&display_list, "TML"));
+        assert_eq!(tml.x, h.x + 8.0);
+        assert_eq!(
+            find(&display_list, "5").x,
+            tml.x + Fixed.measure("TML", SMALL_CAPS)
+        );
+        // 大文字に直すと文字数が変わる文字も、そのまま直す
+        assert_eq!(words(&lay("<abbr>ß</abbr>", WIDTH))[0].2, "SS");
+        // </abbr> のあとは元に戻る
+        assert_eq!(find(&display_list, "x").font(), NORMAL);
+    }
+
+    #[test]
+    fn keeps_small_caps_word_together() {
+        // 幅 60 (右端 47)。"aa" と空白のあとの "A" (37 から 45) に "BC" (小さい 2 文字) は入らないが、
+        // 単語の途中では折り返さないので、"A" から次の行に移す
+        let display_list = lay("aa <abbr>Abc</abbr>", 60.0);
+        let a = find(&display_list, "A");
+        assert_eq!((a.x, a.y), (HSTEP, LINE2));
+        // "BC" は小さいので、同じベースラインにそろえると上端は下がる
+        let bc = find(&display_list, "BC");
+        assert_eq!(bc.x, HSTEP + 8.0);
+        assert_eq!(
+            bc.y + Fixed.metrics(SMALL_CAPS).ascent,
+            a.y + Fixed.metrics(NORMAL).ascent
+        );
+        // 行の中に折り返せる位置がなければ、はみ出したまま置く
+        let display_list = lay("<abbr>Abcdefgh</abbr>", 30.0);
+        let baseline = |item: &DisplayItem| item.y + Fixed.metrics(item.font()).ascent;
+        assert!(
+            display_list
+                .iter()
+                .all(|(item, _)| baseline(item) == LINE1 + 12.0)
+        );
+    }
+
+    #[test]
+    fn keeps_spaces_and_lines_in_pre() {
+        // <pre> の直後の改行は無視する。空白はまとめず、空行も残し、タブは 8 文字ごとの位置まで埋める
+        let display_list = lay("a<pre>\n  b  c\n\n\td</pre>e", WIDTH);
+        assert_eq!(
+            words(&display_list),
+            [
+                (HSTEP, LINE1, "a"),
+                (HSTEP, LINE2, "  b  c"),
+                (HSTEP, LINE2 + 20.0, ""),
+                (HSTEP, LINE2 + 40.0, "        d"),
+                (HSTEP, LINE2 + 60.0, "e")
+            ]
+        );
+        assert_eq!(find(&display_list, "  b  c").font(), MONOSPACE);
+        assert_eq!(find(&display_list, "e").font(), NORMAL);
+        // 直後の改行を無視するのは 1 つだけ
+        let display_list = lay("<pre>\n\nx</pre>", WIDTH);
+        assert_eq!(
+            words(&display_list),
+            [(HSTEP, LINE1, ""), (HSTEP, LINE2, "x")]
+        );
+        // 最後の改行のあとには、空行を作らない
+        assert_eq!(lay("<pre>x\n</pre>", WIDTH).items().len(), 1);
+    }
+
+    #[test]
+    fn does_not_wrap_pre_lines() {
+        // 幅 50 でも、行の途中では折り返さない。中のタグも効く
+        let display_list = lay("<pre>aaaa <b>bbbb</b> cccc\nd</pre>", 50.0);
+        assert_eq!(
+            words(&display_list),
+            [
+                (HSTEP, LINE1, "aaaa "),
+                (HSTEP + 40.0, LINE1, "bbbb"),
+                (HSTEP + 72.0, LINE1, " cccc"),
+                (HSTEP, LINE2, "d")
+            ]
+        );
+        assert_eq!(
+            find(&display_list, "bbbb").font(),
+            Font {
+                weight: Weight::Bold,
+                ..MONOSPACE
+            }
+        );
+        // タブの位置は、タグをまたいでも行の頭から数える
+        assert_eq!(
+            words(&lay("<pre>ab<b>\tc</b></pre>", WIDTH))[1].2,
+            "      c"
+        );
+    }
+
+    #[test]
+    fn expands_tabs_to_next_stop() {
+        let mut column = 3;
+        assert_eq!(expand_tabs("\tx", &mut column), "     x");
+        assert_eq!(column, 9);
+        let mut column = 0;
+        assert!(matches!(
+            expand_tabs("日本", &mut column),
+            std::borrow::Cow::Borrowed("日本")
+        ));
+        assert_eq!(column, 2);
+    }
+
+    #[test]
+    fn counts_words_in_abbr_and_pre() {
+        let display_list = lay("<abbr>Abc ß</abbr> <pre>x\n\n\ty</pre>", WIDTH);
+        assert_eq!(display_list.items.capacity(), display_list.items.len());
+        assert!(display_list.text.capacity() >= display_list.text.len());
     }
 
     #[test]

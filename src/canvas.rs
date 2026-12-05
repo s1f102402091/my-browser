@@ -198,6 +198,7 @@ mod tests {
         size: 12,
         weight: Weight::Normal,
         style: Style::Roman,
+        monospace: false,
     };
 
     #[test]
