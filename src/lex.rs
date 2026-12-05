@@ -1,8 +1,8 @@
 //! HTML を、テキストとタグのトークンに分ける (本の `lex`)。
 //!
 //! 第2章ではタグを取り除いたテキストを返していたが、第3章で、テキスト (`Text`) とタグ (`Tag`)
-//! のトークンを順に返すように作り替える (本と同じ流れ)。並べる側 (`layout`) がタグを見て、
-//! 太字や斜体などに切り替える。
+//! のトークンを順に返すように作り替える (本と同じ流れ)。第4章からは、このトークンから HTML の木を
+//! 作る (`html::parse`。本の `HTMLParser.parse` の中の、1 文字ずつ読むループにあたる)。
 
 use std::borrow::Cow;
 
@@ -30,7 +30,19 @@ pub enum Token<'a> {
 /// タグの外にある `>` は、第2章と同じく表示せずに捨てる (本の第3章のコードでは、その前の
 /// テキストがタグとして扱われて消える)。
 pub fn lex(body: &str) -> Lexer<'_> {
-    Lexer { rest: body }
+    Lexer {
+        rest: body,
+        decode: true,
+    }
+}
+
+/// `lex` と同じくトークンに分けるが、テキストの文字参照を元の文字に戻さず、本文を借用したまま
+/// 返す。トークンを数えるだけのときに、戻すための文字列を作らないため (`html::parse` の見積もり)。
+pub fn lex_undecoded(body: &str) -> Lexer<'_> {
+    Lexer {
+        rest: body,
+        decode: false,
+    }
 }
 
 /// `lex` が返すトークンの列。
@@ -38,6 +50,8 @@ pub fn lex(body: &str) -> Lexer<'_> {
 pub struct Lexer<'a> {
     /// まだトークンに分けていない部分。
     rest: &'a str,
+    /// テキストの文字参照を、元の文字に戻すか。
+    decode: bool,
 }
 
 impl<'a> Iterator for Lexer<'a> {
@@ -67,22 +81,15 @@ impl<'a> Iterator for Lexer<'a> {
                 .strip_prefix('>')
                 .unwrap_or(&self.rest[end..]);
             if !text.is_empty() {
-                return Some(Token::Text(decode(text)));
+                let text = if self.decode {
+                    decode(text)
+                } else {
+                    Cow::Borrowed(text)
+                };
+                return Some(Token::Text(text));
             }
         }
     }
-}
-
-/// `view-source:` で、HTML をそのままテキストとして並べるためのトークン (練習問題 1-5)。
-///
-/// タグも文字参照もそのまま表示する。HTML の 1 行が 1 つのテキストで、行の間に改行 (`<br>`) を
-/// 挟む (改行も空白として扱うので、挟まないとソースが 1 つの段落になる)。
-pub fn source(body: &str) -> impl Iterator<Item = Token<'_>> + Clone {
-    body.split('\n').enumerate().flat_map(|(i, line)| {
-        let line_break = (i > 0).then_some(Token::Tag("br"));
-        let text = (!line.is_empty()).then_some(Token::Text(Cow::Borrowed(line)));
-        line_break.into_iter().chain(text)
-    })
 }
 
 /// テキストの文字参照を、元の文字に戻す。文字参照がなければ借用のまま返す。
@@ -203,6 +210,15 @@ mod tests {
     }
 
     #[test]
+    fn undecoded_tokens_borrow_entities_as_is() {
+        let tokens: Vec<_> = lex_undecoded("<p>&lt;a&gt;</p>").collect();
+        assert!(matches!(tokens[1], Token::Text(Cow::Borrowed("&lt;a&gt;"))));
+        // 分け方は lex と同じ
+        let html = "a<b>&amp;</b>>c<";
+        assert_eq!(lex_undecoded(html).count(), lex(html).count());
+    }
+
+    #[test]
     fn entities_inside_tags_are_left_as_is() {
         assert_eq!(
             tokens("<a title=\"&lt;\">link</a>"),
@@ -220,21 +236,6 @@ mod tests {
         assert_eq!(
             tokens("a\nb&#27;c"),
             [Token::Text(Cow::Owned("a\nb\u{1b}c".into()))]
-        );
-    }
-
-    #[test]
-    fn view_source_breaks_lines() {
-        let tokens: Vec<_> = source("<p>a &amp; b</p>\n\nx\r\n").collect();
-        assert_eq!(
-            tokens,
-            [
-                text("<p>a &amp; b</p>"),
-                Token::Tag("br"),
-                Token::Tag("br"),
-                text("x\r"),
-                Token::Tag("br"),
-            ]
         );
     }
 }
