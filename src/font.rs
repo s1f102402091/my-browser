@@ -39,6 +39,18 @@ const FAMILIES: [fontdb::Family<'_>; 6] = [
     fontdb::Family::SansSerif,
 ];
 
+/// `<pre>` の中を描く等幅のフォントの候補 (練習問題 3-5。先にあるものほど優先する)。
+///
+/// 日本語も幅がそろうよう、日本語の等幅のフォントを先に並べる。本文と同じ HackGen Console NF なら、
+/// 本文のフォントをそのまま使う (読み込むフォントは増えない)。
+const MONOSPACE_FAMILIES: [fontdb::Family<'_>; 5] = [
+    fontdb::Family::Name("HackGen Console NF"),
+    fontdb::Family::Name("BIZ UDGothic"),
+    fontdb::Family::Name("MS Gothic"),
+    fontdb::Family::Name("Noto Sans Mono CJK JP"),
+    fontdb::Family::Monospace,
+];
+
 /// 本文のフォントにない文字を探すフォント (先にあるものほど優先する)。見つからないものは使わない。
 const FALLBACK_FAMILIES: [&str; 6] = [
     // 絵文字 (Linux の Noto Emoji は白黒の輪郭だけの版。色付きの Noto Color Emoji は画像か
@@ -72,12 +84,18 @@ const MAX_COLOR_LAYERS: usize = 512;
 /// 前の文字を絵文字として表示する印 (異体字セレクタ 16、U+FE0F)。例: ☀️ は ☀ と U+FE0F。
 const EMOJI_PRESENTATION: char = '\u{FE0F}';
 
+/// 太さと傾きの組 (`VARIANTS` の順) ごとの、使うフォントの一覧。
+type Variants<T> = [Vec<T>; 4];
+
 /// 文字を描くフォント。太さと傾きの組ごとに、本文のフォントとフォールバックの一覧を持つ。
 pub struct Fonts {
     /// 読み込んだフォントのファイル。同じファイルは 1 回だけ読み込む。
     files: Vec<FontFile>,
-    /// 太さと傾きの組 (`VARIANTS` の順) ごとに使うフォント。最初が本文のフォント。
-    variants: [Vec<FaceSource>; 4],
+    /// 太さと傾きの組ごとに使うフォント。最初が本文のフォント。
+    variants: Variants<FaceSource>,
+    /// `<pre>` の中で使うフォント (練習問題 3-5)。最初が等幅のフォントで、残りは本文の一覧と同じ。
+    /// 等幅のフォントが本文のフォントと同じ (または見つからない) なら `None` で、本文の一覧を使う。
+    monospace: Option<Variants<FaceSource>>,
 }
 
 /// 太さと傾きの組の一覧で使う、1 つのフォント。
@@ -99,37 +117,64 @@ impl Fonts {
         database.load_system_fonts();
         let mut loader = Loader {
             database: &database,
-            fonts: Self {
-                files: Vec::new(),
-                variants: Default::default(),
-            },
+            files: Vec::new(),
         };
+        let mut variants = Variants::default();
         for family in &FAMILIES {
-            match loader.add_family(family, false) {
+            match loader.add_family(family, false, &mut variants) {
                 Ok(()) => break,
                 Err(err) => warn(&err),
             }
         }
-        if loader.fonts.variants[0].is_empty() {
+        let Some(body) = variants[0]
+            .first()
+            .map(|source| loader.files[source.file].id)
+        else {
             return Err(FontError::NotFound);
+        };
+        // 等幅のフォントは、本文のフォールバックを足す前に決める (本文の一覧と重なるかを見るため)
+        let mut monospace = Variants::default();
+        for family in &MONOSPACE_FAMILIES {
+            if loader.query(family, Weight::Normal, Style::Roman) == Some(body) {
+                break;
+            }
+            match loader.add_family(family, false, &mut monospace) {
+                Ok(()) => break,
+                Err(err) => warn(&err),
+            }
         }
         for name in FALLBACK_FAMILIES {
-            if let Err(err) = loader.add_family(&fontdb::Family::Name(name), true) {
+            if let Err(err) = loader.add_family(&fontdb::Family::Name(name), true, &mut variants) {
                 warn(&err);
             }
         }
-        Ok(loader.fonts)
+        // 等幅のフォントにない文字 (絵文字など) は、本文の一覧で探す
+        let monospace = (!monospace[0].is_empty()).then(|| {
+            for (mono, body) in monospace.iter_mut().zip(&variants) {
+                mono.extend_from_slice(body);
+            }
+            monospace
+        });
+        Ok(Self {
+            files: loader.files,
+            variants,
+            monospace,
+        })
     }
 
     /// 描くときと測るときに使うフォント。フォントのデータを借用するだけで、コピーはしない。
     pub fn faces(&self) -> Faces<'_> {
-        Faces {
-            variants: self.variants.each_ref().map(|sources| {
+        let faces = |variants: &Variants<FaceSource>| {
+            variants.each_ref().map(|sources| {
                 sources
                     .iter()
                     .map(|source| self.files[source.file].face(source.oblique))
                     .collect()
-            }),
+            })
+        };
+        Faces {
+            variants: faces(&self.variants),
+            monospace: self.monospace.as_ref().map(faces),
         }
     }
 }
@@ -137,22 +182,28 @@ impl Fonts {
 /// フォントを読み込む途中の状態。OS のフォントの一覧 (`database`) は、読み込み終えたら捨てる。
 struct Loader<'d> {
     database: &'d fontdb::Database,
-    fonts: Fonts,
+    /// 読み込んだフォントのファイル (`Fonts::files` になる)。
+    files: Vec<FontFile>,
 }
 
 impl Loader<'_> {
-    /// ファミリー `family` のフォントを、太さと傾きの組ごとに読み込んで、一覧の最後に足す。
+    /// ファミリー `family` のフォントを、太さと傾きの組ごとに読み込んで、一覧 `variants` の最後に足す。
     ///
     /// 普通の太さのフォントが見つからない、または読めなければ `Err`。太字や斜体のフォントが
     /// ない、または読めなければ、普通の太さのフォントで代える (斜体は傾けて描く)。
     /// `fallback` なら、描けないフォント (`FontFile::usable_as_fallback`) と、もう一覧にある
     /// フォントは足さない。
-    fn add_family(&mut self, family: &fontdb::Family<'_>, fallback: bool) -> Result<(), FontError> {
+    fn add_family(
+        &mut self,
+        family: &fontdb::Family<'_>,
+        fallback: bool,
+        variants: &mut Variants<FaceSource>,
+    ) -> Result<(), FontError> {
         let regular_id = self
             .query(family, Weight::Normal, Style::Roman)
             .ok_or(FontError::NotFound)?;
-        let files = &self.fonts.files;
-        if self.fonts.variants[0]
+        let files = &self.files;
+        if variants[0]
             .iter()
             .any(|source| files[source.file].id == regular_id)
         {
@@ -181,7 +232,7 @@ impl Loader<'_> {
             }
             let base = roman[weight];
             let has_italic = style == Style::Italic && file != base && self.is_italic(file);
-            let sources = &mut self.fonts.variants[i];
+            let sources = &mut variants[i];
             if style == Style::Roman || has_italic {
                 sources.push(FaceSource {
                     file,
@@ -226,14 +277,14 @@ impl Loader<'_> {
     /// `Fonts::files` の `file` 番目が、斜体 (または斜めの) フォントか。
     fn is_italic(&self, file: usize) -> bool {
         self.database
-            .face(self.fonts.files[file].id)
+            .face(self.files[file].id)
             .is_some_and(|face| face.style != fontdb::Style::Normal)
     }
 
     /// フォント `id` を読み込み、`Fonts::files` の何番目かを返す。読み込み済みなら、それを使う。
     /// `fallback` で、描けないフォントなら `None`。
     fn open(&mut self, id: fontdb::ID, fallback: bool) -> Result<Option<usize>, FontError> {
-        let files = &mut self.fonts.files;
+        let files = &mut self.files;
         if let Some(i) = files.iter().position(|file| file.id == id) {
             return Ok(Some(i));
         }
@@ -259,13 +310,19 @@ fn warn(err: &FontError) {
 
 /// 描くときと測るときに使うフォント。太さと傾きの組ごとに、本文のフォントとフォールバックの一覧。
 pub struct Faces<'a> {
-    variants: [Vec<Face<'a>>; 4],
+    variants: Variants<Face<'a>>,
+    /// `<pre>` の中で使うフォント (練習問題 3-5)。`None` なら本文と同じ。
+    monospace: Option<Variants<Face<'a>>>,
 }
 
 impl<'a> Faces<'a> {
-    /// `font` の太さと傾きで使うフォントの一覧。最初が本文のフォント。
+    /// `font` の太さと傾きで使うフォントの一覧。最初が本文 (`<pre>` の中なら等幅) のフォント。
     pub fn get(&self, font: Font) -> &[Face<'a>] {
-        &self.variants[variant(font.weight, font.style)]
+        let variants = match &self.monospace {
+            Some(monospace) if font.monospace => monospace,
+            _ => &self.variants,
+        };
+        &variants[variant(font.weight, font.style)]
     }
 
     /// `text` を `font` で描く字形を、左から順に返す。フォントと字形と、左端からの位置 (論理ピクセル)。
@@ -799,6 +856,7 @@ mod tests {
         size: 12,
         weight: Weight::Normal,
         style: Style::Roman,
+        monospace: false,
     };
 
     // フォントの有無は環境によるので、フォントが必ずある Windows でだけ確かめる
@@ -856,6 +914,30 @@ mod tests {
             let (face, _) = find_glyph(faces.get(italic), 'ب', false).unwrap();
             assert!(face.oblique);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uses_monospace_font_in_pre() {
+        let fonts = Fonts::load().unwrap();
+        let faces = fonts.faces();
+        let monospace = Font {
+            monospace: true,
+            ..NORMAL
+        };
+        // 等幅のフォント (HackGen Console NF か BIZ UDGothic など) では、i と W の幅が同じ
+        assert_eq!(faces.measure("i", monospace), faces.measure("W", monospace));
+        // 日本語の等幅のフォントなら、日本語の文字は英数字の 2 倍。日本語のフォントのない環境では
+        // OS の標準の等幅 (Courier New など) になり、日本語はフォールバックで描くので確かめない
+        if find_glyph(&faces.get(monospace)[..1], '日', false).is_some() {
+            assert_eq!(
+                faces.measure("日", monospace),
+                faces.measure("ii", monospace)
+            );
+        }
+        // 等幅のフォントにない文字 (絵文字) も、本文と同じフォールバックで描ける
+        let (face, id) = find_glyph(faces.get(monospace), '😀', false).unwrap();
+        assert!(face.color_layers(id).is_some());
     }
 
     #[cfg(windows)]
