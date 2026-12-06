@@ -7,7 +7,8 @@
 
 use unicode_linebreak::linebreaks;
 
-use crate::html::{Element, Tree, Visit, is_space};
+use crate::html::{Element, Tree, Visit};
+use crate::lex::is_space;
 
 /// ウィンドウを開くときの幅と高さ (本の `WIDTH, HEIGHT`)。開いたあとは大きさを変えられる
 /// (練習問題 2-3)。
@@ -1636,11 +1637,23 @@ mod tests {
                     <script>var x = 1;</script></head><body>a <script>if (a<b) {}</script>b\
                     <STYLE>.c {}</STYLE> <noscript>c</noscript></body></html>";
         assert_eq!(words_of(&lay(html, WIDTH)), ["a", "b", "c"]);
-        // <script> の中の `<` から開いた要素 (`<b && c>`) も、</script> で一緒に閉じるので、
-        // 後ろは表示する
+        // <script> の中はタグとして読まないので (練習問題 4-3)、中の `</div>` で外の <div> を
+        // 閉じず、後ろの JavaScript も表示しない
         assert_eq!(
-            words_of(&lay("<script>if (a<b && c>d) {}</script>e", WIDTH)),
+            words_of(&lay(
+                "<div><script>if (a<b && c>d) w(\"</div>\");</script>e</div>",
+                WIDTH
+            )),
             ["e"]
+        );
+    }
+
+    #[test]
+    fn shows_angle_brackets_in_text_but_not_comments() {
+        // タグでない `<` と、タグの外の `>` は表示する。コメントの中は表示しない (練習問題 4-1)
+        assert_eq!(
+            words_of(&lay("a < b<!-- c > d -->A>B", WIDTH)),
+            ["a", "<", "b", "A>B"]
         );
     }
 
