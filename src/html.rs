@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use crate::lex::{Token, lex, lex_undecoded};
+use crate::lex::{self, Token, is_space, lex, lex_undecoded};
 
 /// 中身を持たない要素 (本の `SELF_CLOSING_TAGS`)。閉じタグを待たずに閉じる。
 const SELF_CLOSING_TAGS: [&str; 14] = [
@@ -59,7 +59,8 @@ struct Node<'a> {
 /// 節の中身。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeData<'a> {
-    /// テキスト (本の `Text`)。文字参照は元の文字に戻してある (`lex` と同じ)。
+    /// テキスト (本の `Text`)。文字参照は元の文字に戻してある (`lex` と同じく、`<script>`・`<style>`
+    /// の中身だけは戻さない)。
     Text(Cow<'a, str>),
     /// 要素 (本の `Element`)。
     Element(Element<'a>),
@@ -75,14 +76,10 @@ pub struct Element<'a> {
 impl<'a> Element<'a> {
     /// タグの名前 (本の `tag`)。元の HTML のまま返すので、比べるときは `is` を使う。
     ///
-    /// 本と同じく、空白で区切った最初の部分とする。末尾の `/` (`<br/>`) は除く (本のままだと
-    /// `br/` という名前になり、閉じない要素として扱われて、後ろの要素が中に入ってしまう)。
+    /// 空白・`/`・`>` の手前までとする (`lex::tag_name`)。本は空白で区切った最初の部分とするので、
+    /// `<br/>` が `br/` という名前になり、閉じない要素として扱われて、後ろの要素が中に入ってしまう。
     pub fn tag(self) -> &'a str {
-        let name = self.raw.split_ascii_whitespace().next().unwrap_or_default();
-        match name.strip_suffix('/') {
-            Some(stripped) if !stripped.is_empty() => stripped,
-            _ => name,
-        }
+        lex::tag_name(self.raw)
     }
 
     /// タグの名前が `name` か。大文字・小文字は区別しない (本は名前を小文字にしてから比べる)。
@@ -92,44 +89,17 @@ impl<'a> Element<'a> {
 
     /// 属性の名前と値を、書かれた順に返す (本の `get_attributes`)。
     ///
-    /// 本と同じく、名前のあとを空白で区切り、`=` の前を名前、後ろを値とする (`=` がなければ値は空)。
-    /// 3 文字以上で引用符 (`"` か `'`) で始まる値は、最初と最後の文字を除く。引用符の中の空白
-    /// (練習問題 4-4) と、値の中の文字参照はまだ扱わない。名前は元の HTML のまま返す
-    /// (本は小文字にする)。
+    /// 練習問題 4-4 で、タグの終わりを探す `lex` と同じく HTML の決まりどおりに読む
+    /// (`lex::attributes`)。引用符で囲んだ値には、空白や `>` も入る。名前は元の HTML のまま返し
+    /// (本は小文字にする)、値の中の文字参照はまだ戻さない。
     pub fn attributes(self) -> impl Iterator<Item = (&'a str, &'a str)> {
-        self.raw
-            .split_ascii_whitespace()
-            .skip(1)
-            .map(|pair| match pair.split_once('=') {
-                Some((key, value)) => (key, unquote(value)),
-                None => (pair, ""),
-            })
+        lex::attributes(self.raw)
     }
 
     /// `<` と `>` の間 (タグの名前と属性)。
     pub fn raw(self) -> &'a str {
         self.raw
     }
-}
-
-/// 属性の値の引用符を除く (本の `value[1:-1]`)。本は文字で数えるので、ここでも最初と最後の
-/// 「文字」を除く (バイトで切ると、最後の文字が全角のときに文字の途中で切ってしまう)。
-fn unquote(value: &str) -> &str {
-    let mut chars = value.chars();
-    if !value.starts_with(['"', '\'']) || chars.clone().nth(2).is_none() {
-        return value;
-    }
-    chars.next();
-    chars.next_back();
-    chars.as_str()
-}
-
-/// HTML で空白として扱う文字 (空白・タブ・改行・改ページ・復帰)。
-///
-/// 本の `isspace` や `split()` と違い、改行しない空白 (U+00A0、`&nbsp;`) や全角の空白 (U+3000) は
-/// 文字として残す。
-pub fn is_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\x0C' | '\r')
 }
 
 /// `name` が `names` のどれかか (大文字・小文字を区別しない)。
@@ -342,7 +312,7 @@ pub fn parse(body: &str) -> Tree<'_> {
     let estimate = lex_undecoded(body)
         .filter(|token| match token {
             Token::Text(_) => true,
-            Token::Tag(tag) => !tag.starts_with(['/', '!']),
+            Token::Tag(tag) => !tag.starts_with('/'),
         })
         .count()
         .saturating_add(3);
@@ -433,14 +403,11 @@ impl<'a> HtmlParser<'a> {
 
     /// タグを読む (本の `add_tag`)。開きタグなら要素を足し、閉じタグなら要素を閉じる。
     ///
-    /// 本と同じく、`!` で始まるタグ (`<!doctype html>` やコメント) は無視する。名前のないタグ
-    /// (`<>`) も無視する (本は名前を取り出すところで止まる)。
+    /// 本は `!` で始まるタグ (`<!doctype html>` やコメント) をここで無視するが、ここでは `lex` が
+    /// 読み飛ばすので、届くのは名前が英字で始まるタグ (閉じタグは `/` のあと) だけ (練習問題 4-1)。
     fn add_tag(&mut self, raw: &'a str) {
         let element = Element { raw };
         let tag = element.tag();
-        if tag.is_empty() || tag.starts_with('!') {
-            return;
-        }
         self.implicit_tags(Some(tag));
         if let Some(name) = tag.strip_prefix('/') {
             self.close(name);
@@ -704,10 +671,25 @@ mod tests {
     }
 
     #[test]
-    fn ignores_doctype_comments_and_empty_tags() {
+    fn ignores_doctype_comments_and_bogus_tags() {
+        // `lex` が読み飛ばすので、木には入らない。`<>` はテキスト
         assert_eq!(
-            parsed("<!DOCTYPE html><!-- c -->a<>b</>"),
-            r#"<html><body>"a""b"</body></html>"#
+            parsed("<!DOCTYPE html><!-- <p> -->a<>b</><?php echo 1 ?>c"),
+            r#"<html><body>"a<>b""c"</body></html>"#
+        );
+        // 本と同じく、<!doctype> のあとの改行では <body> を補わない
+        assert_eq!(
+            parsed("<!doctype html>\n<title>T</title>"),
+            r#"<html><head><title>"T"</title></head></html>"#
+        );
+    }
+
+    #[test]
+    fn keeps_script_contents_as_text() {
+        // 練習問題 4-3。<script> の中の `</div>` で、外の <div> を閉じない
+        assert_eq!(
+            parsed("<div><script>if (a < b) w(\"</div>\");</script>c</div>"),
+            r#"<html><body><div><script>"if (a < b) w(\"</div>\");"</script>"c"</div></body></html>"#
         );
     }
 
@@ -729,8 +711,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_attributes_like_the_book() {
-        let tree = parse(r#"<a href="x" ID='y' checked data=z title="日本" e="" f="g h">"#);
+    fn reads_attributes_like_html() {
+        let tree = parse(r#"<a href="x" ID='y' checked data=z title="日本" e="" f="g > h">"#);
         let a = tree
             .root()
             .children()
@@ -750,13 +732,11 @@ mod tests {
                 ("ID", "y"),
                 ("checked", ""),
                 ("data", "z"),
-                // 最後の文字が全角でも、文字の境目で引用符を除く
                 ("title", "日本"),
-                // 本と同じく、2 文字以下の値は引用符を除かない
-                ("e", r#""""#),
-                // 引用符の中の空白は、まだ扱わない (練習問題 4-4)
-                ("f", "\"g"),
-                ("h\"", ""),
+                // 空の値も引用符を除く (本は 2 文字以下の値の引用符を除かない)
+                ("e", ""),
+                // 引用符の中の空白や `>` も値に入る (練習問題 4-4)
+                ("f", "g > h"),
             ]
         );
     }
@@ -769,18 +749,8 @@ mod tests {
         assert_eq!(name("br/"), "br");
         assert_eq!(name("br /"), "br");
         assert_eq!(name("b class=\"x\""), "b");
-        assert_eq!(name(" b"), "b");
         assert_eq!(name("/"), "/");
         assert_eq!(name(""), "");
-    }
-
-    #[test]
-    fn unquotes_by_characters() {
-        assert_eq!(unquote(r#""本""#), "本");
-        assert_eq!(unquote("'abc'"), "abc");
-        assert_eq!(unquote(r#""ab"#), "a");
-        assert_eq!(unquote("abc"), "abc");
-        assert_eq!(unquote("\"\""), "\"\"");
     }
 
     #[test]

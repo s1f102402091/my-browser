@@ -238,10 +238,10 @@ mod tests {
 
     #[test]
     fn quotes_attribute_values_unambiguously() {
-        // 本の決まりで引用符を外さない `""` も、区別できる形で書く
+        // 空の値や、引用符・空白・`>` を含む値も、区別できる形で書く
         assert_eq!(
-            rendered_as("<p async=\"\" title='a b'>", false, Output::Tree),
-            "<html>\n  <body>\n    <p async=\"\\\"\\\"\" title=\"'a\" b'=\"\">\n"
+            rendered_as("<p async=\"\" title='a \"b\" > c'>", false, Output::Tree),
+            "<html>\n  <body>\n    <p async=\"\" title=\"a \\\"b\\\" > c\">\n"
         );
     }
 
