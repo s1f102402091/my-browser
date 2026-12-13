@@ -26,15 +26,53 @@ const HEAD_TAGS: [&str; 9] = [
     "base", "basefont", "bgsound", "noscript", "link", "meta", "title", "style", "script",
 ];
 
+/// 開きタグで、開いている `<p>` を閉じる要素 (練習問題 4-2)。HTML の決まりの、ブロックの要素。
+/// `<p>` の中に `<div>` や `<table>` などのブロックが入らないようにする。`<table>` は、HTML の
+/// 決まりでは古い書き方のページ (quirks モード) でだけ閉じないが、ここではいつも閉じる。
+#[rustfmt::skip] // 種類ごとに行を分けて並べるため
+const CLOSES_P_TAGS: [&str; 41] = [
+    // 段落と節
+    "p", "address", "article", "aside", "blockquote", "center", "details", "dialog", "div",
+    "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "nav", "search",
+    "section", "summary",
+    // 見出し
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    // リスト
+    "ul", "ol", "menu", "dir", "li", "dl", "dd", "dt",
+    // 整形済みテキスト・フォーム・表・横線
+    "pre", "listing", "plaintext", "xmp", "form", "table", "hr",
+];
+
+/// 閉じタグを省いた `<p>`・`<li>`・`<dd>`・`<dt>` を探すときに越えない要素 (HTML の決まりの button
+/// scope)。表のセルの中の `<p>` が、表の外の `<p>` を閉じないようにする。
+const SCOPE_BOUNDARIES: [&str; 10] = [
+    "applet", "button", "caption", "html", "marquee", "object", "table", "td", "template", "th",
+];
+
+/// リスト。`<li>` を探すときに越えない (入れ子のリストの中の `<li>` が、外の `<li>` を閉じない)。
+const LIST_TAGS: [&str; 3] = ["ul", "ol", "menu"];
+
+/// 書式の要素 (HTML の決まりの formatting elements。練習問題 4-6)。入れ子がずれて閉じられたら、
+/// 閉じタグのあとに開き直す。
+const FORMATTING_TAGS: [&str; 14] = [
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
+];
+
+/// 1 つの閉じタグで開き直す書式の要素の数の上限。`<b>` を M 個、`<i>` を N 個開いてから `</b>` を
+/// M 個並べた細工されたページで、開き直す節が M×N 個に増えないように。HTML の決まりにも、
+/// 同じ書式の要素を覚えておくのは 3 個までという決まりがある。
+const MAX_REOPEN: usize = 3;
+
 /// 節がないことを表す番号 (親のない根、子のない節、最後の兄弟)。
 const NONE: u32 = u32::MAX;
 
 /// 木に持てる節の数の上限 (番号を 4 バイトで持ち、`NONE` は使わないため)。
 const MAX_NODES: usize = NONE as usize;
 
-/// 1 つのトークンで足す節の数の上限。トークン自身の節と、補う `<html>` と `<body>`
-/// (または `<head>`)。
-const NODES_PER_TOKEN: usize = 3;
+/// 1 つのトークンで足す節の数の上限。開きタグなら、トークン自身の節と、補う `<html>` と `<body>`
+/// (または `<head>`) の 3 つ。閉じタグなら、補う `<html>` と `<body>` と、開き直す書式の要素
+/// (`MAX_REOPEN`) の 5 つ。
+const NODES_PER_TOKEN: usize = 2 + MAX_REOPEN;
 
 /// HTML の構文木 (本の `HTMLParser(body).parse()` が返す木)。
 ///
@@ -362,6 +400,73 @@ struct HtmlParser<'a> {
     /// いるかを、`unfinished` を端から調べずに知るため。開いていない要素の閉じタグが続くページで、
     /// 閉じタグのたびに何万もの開いている要素を調べないように。
     open_counts: HashMap<Name<'a>, u32>,
+    /// 閉じタグを省いた要素を探すときに使う要素の、`unfinished` の中の位置 (練習問題 4-2)。
+    positions: Positions,
+}
+
+/// 閉じタグを省いた `<p>`・`<li>`・`<dd>`・`<dt>` を探すときに使う要素の、`unfinished` の中の位置。
+/// どれも外側から順に並ぶ (最後がいちばん内側)。
+///
+/// 開いている要素を内側から順に調べると、細工されたページ (`<p><button>` のあとに `<div>` を何万も
+/// 入れ子にし、`<hr>` を何万も並べるなど) で、開きタグのたびに何万もの要素を調べることになる。
+/// 位置を覚えておけば、いちばん内側の位置を比べるだけで済む。
+#[derive(Debug, Default)]
+struct Positions {
+    p: Vec<usize>,
+    li: Vec<usize>,
+    /// `<dd>` と `<dt>` (互いに閉じ合う)。
+    dd_dt: Vec<usize>,
+    /// `<ul>`・`<ol>`・`<menu>`。
+    lists: Vec<usize>,
+    dl: Vec<usize>,
+    /// 越えない要素 (`SCOPE_BOUNDARIES`)。
+    boundaries: Vec<usize>,
+}
+
+impl Positions {
+    /// 名前が `tag` の要素の位置を覚える一覧。覚えない要素なら `None`。
+    fn stack(&mut self, tag: &str) -> Option<&mut Vec<usize>> {
+        if tag.eq_ignore_ascii_case("p") {
+            Some(&mut self.p)
+        } else if tag.eq_ignore_ascii_case("li") {
+            Some(&mut self.li)
+        } else if is_one_of(tag, &["dd", "dt"]) {
+            Some(&mut self.dd_dt)
+        } else if is_one_of(tag, &LIST_TAGS) {
+            Some(&mut self.lists)
+        } else if tag.eq_ignore_ascii_case("dl") {
+            Some(&mut self.dl)
+        } else if is_one_of(tag, &SCOPE_BOUNDARIES) {
+            Some(&mut self.boundaries)
+        } else {
+            None
+        }
+    }
+
+    /// `len` 番目から内側の位置を忘れる (`unfinished` をその長さに縮めたとき)。
+    fn truncate(&mut self, len: usize) {
+        let Self {
+            p,
+            li,
+            dd_dt,
+            lists,
+            dl,
+            boundaries,
+        } = self;
+        for stack in [p, li, dd_dt, lists, dl, boundaries] {
+            while stack.last().is_some_and(|&at| at >= len) {
+                stack.pop();
+            }
+        }
+    }
+}
+
+/// `targets` のいちばん内側の位置。それより内側に `stops` か越えない要素があれば `None`
+/// (HTML の決まりの「scope の中にあるか」)。
+fn in_scope(targets: &[usize], stops: &[usize], boundaries: &[usize]) -> Option<usize> {
+    let target = *targets.last()?;
+    let stop = stops.last().max(boundaries.last());
+    stop.is_none_or(|&stop| stop < target).then_some(target)
 }
 
 impl<'a> HtmlParser<'a> {
@@ -371,6 +476,7 @@ impl<'a> HtmlParser<'a> {
             nodes: Vec::with_capacity(capacity.min(MAX_NODES)),
             unfinished: Vec::new(),
             open_counts: HashMap::new(),
+            positions: Positions::default(),
         }
     }
 
@@ -411,18 +517,63 @@ impl<'a> HtmlParser<'a> {
         self.implicit_tags(Some(tag));
         if let Some(name) = tag.strip_prefix('/') {
             self.close(name);
-        } else if is_one_of(tag, &SELF_CLOSING_TAGS) {
+            return;
+        }
+        self.close_omitted(tag);
+        if is_one_of(tag, &SELF_CLOSING_TAGS) {
             self.push(NodeData::Element(element));
         } else {
             self.open(element);
         }
     }
 
+    /// 開きタグ `tag` の前に、閉じタグを省いた要素を閉じる (練習問題 4-2)。
+    ///
+    /// 本では `<p>` の開きタグで開いている `<p>` を閉じ、`<li>` も同じようにする (入れ子のリストは
+    /// 作れるように)。ここでは HTML の決まりに合わせて、次のようにする。
+    /// - ブロックの要素 (`CLOSES_P_TAGS`) の開きタグで、開いている `<p>` を閉じる。
+    /// - `<li>` で、開いている `<li>` を閉じる。リスト (`<ul>` など) は越えない。
+    /// - `<dd>`・`<dt>` で、開いている `<dd>`・`<dt>` を閉じる。`<dl>` は越えない。
+    ///
+    /// どれも、表のセルや `<button>` など (`SCOPE_BOUNDARIES`) は越えない。間に開いている要素も
+    /// 一緒に閉じるが、書式の要素は開き直さない (`close` で開き直すのは、書式の要素の閉じタグの
+    /// ときだけ。本の練習問題 4-6 と同じ)。
+    fn close_omitted(&mut self, tag: &str) {
+        if is_one_of(tag, &CLOSES_P_TAGS) {
+            let Positions { p, boundaries, .. } = &self.positions;
+            if let Some(at) = in_scope(p, &[], boundaries) {
+                self.close_from(at);
+            }
+        }
+        let Positions {
+            li,
+            dd_dt,
+            lists,
+            dl,
+            boundaries,
+            ..
+        } = &self.positions;
+        let found = if tag.eq_ignore_ascii_case("li") {
+            in_scope(li, lists, boundaries)
+        } else if is_one_of(tag, &["dd", "dt"]) {
+            in_scope(dd_dt, dl, boundaries)
+        } else {
+            None
+        };
+        if let Some(at) = found {
+            self.close_from(at);
+        }
+    }
+
     /// 要素を足して開く。
     fn open(&mut self, element: Element<'a>) {
+        let at = self.unfinished.len();
         let id = self.push(NodeData::Element(element));
         self.unfinished.push(id);
         *self.open_counts.entry(Name(element.tag())).or_insert(0) += 1;
+        if let Some(stack) = self.positions.stack(element.tag()) {
+            stack.push(at);
+        }
     }
 
     /// 名前が `name` の、いちばん内側の開いている要素を閉じる。間に開いている要素もまとめて閉じる。
@@ -434,6 +585,10 @@ impl<'a> HtmlParser<'a> {
     ///
     /// 開いていない名前は `open_counts` ですぐに分かるので、`unfinished` を調べるのは、見つかる
     /// ときだけ。そのときは調べた要素をすべて閉じるので、調べる手間は閉じる要素の数で済む。
+    ///
+    /// 書式の要素 (`<b>` など) を閉じるとき、その内側に開いていた書式の要素は、閉じタグのあとに
+    /// 開き直す (練習問題 4-6。`<b>Bold <i>both</b> italic</i>` では `</b>` の前に `</i>` を、
+    /// 後ろに `<i>` を補い、「italic」を斜体のままにする)。開き直すのは外側から `MAX_REOPEN` 個まで。
     fn close(&mut self, name: &'a str) {
         if !self.open_counts.contains_key(&Name(name)) {
             return;
@@ -443,7 +598,26 @@ impl<'a> HtmlParser<'a> {
             .iter()
             .rposition(|&id| element_at(&self.nodes, id).is(name))
             .expect("open_counts にある名前の要素は開いている");
-        for id in self.unfinished.drain(found.max(1)..) {
+        let mut reopen = [None; MAX_REOPEN];
+        if is_one_of(name, &FORMATTING_TAGS) {
+            let inner = self.unfinished[found + 1..]
+                .iter()
+                .map(|&id| element_at(&self.nodes, id))
+                .filter(|element| is_one_of(element.tag(), &FORMATTING_TAGS));
+            for (slot, element) in reopen.iter_mut().zip(inner) {
+                *slot = Some(element);
+            }
+        }
+        self.close_from(found);
+        for element in reopen.into_iter().flatten() {
+            self.open(element);
+        }
+    }
+
+    /// `unfinished` の `at` 番目から内側の要素を、すべて閉じる。根の `<html>` は閉じない。
+    fn close_from(&mut self, at: usize) {
+        let at = at.max(1);
+        for id in self.unfinished.drain(at..) {
             let closed = Name(element_at(&self.nodes, id).tag());
             match self.open_counts.get_mut(&closed) {
                 Some(count) if *count > 1 => *count -= 1,
@@ -452,6 +626,7 @@ impl<'a> HtmlParser<'a> {
                 }
             }
         }
+        self.positions.truncate(at);
     }
 
     /// 省かれた `<html>`・`<head>`・`<body>` と `</head>` を補う (本の `implicit_tags`)。
@@ -694,12 +869,130 @@ mod tests {
     }
 
     #[test]
-    fn nests_unclosed_paragraphs_like_the_book() {
-        // 閉じていない <p> は入れ子になる (練習問題 4-2 で直す)
+    fn closes_paragraphs_at_next_paragraph_or_block() {
+        // 練習問題 4-2 の例。入れ子ではなく、兄弟の 2 つの段落にする
         assert_eq!(
-            parsed("<p>a<p>b"),
-            r#"<html><body><p>"a"<p>"b"</p></p></body></html>"#
+            parsed("<p>hello<p>world</p>"),
+            r#"<html><body><p>"hello"</p><p>"world"</p></body></html>"#
         );
+        // ブロックの要素の開きタグでも閉じる。間に開いている要素も一緒に閉じる
+        assert_eq!(
+            parsed("<p>text<blockquote>quote</blockquote>after"),
+            r#"<html><body><p>"text"</p><blockquote>"quote"</blockquote>"after"</body></html>"#
+        );
+        assert_eq!(
+            parsed("<p>a<span>b<hr>c"),
+            r#"<html><body><p>"a"<span>"b"</span></p><hr></hr>"c"</body></html>"#
+        );
+        // ブロックでない要素では閉じない
+        assert_eq!(
+            parsed("<P>a<b>b</b><img>c"),
+            r#"<html><body><P>"a"<b>"b"</b><img></img>"c"</P></body></html>"#
+        );
+    }
+
+    #[test]
+    fn does_not_close_paragraphs_across_scope_boundaries() {
+        // <button> の中の <p> は、外の <p> を閉じない
+        assert_eq!(
+            parsed("<p>a<button><p>b</button>c</p>"),
+            r#"<html><body><p>"a"<button><p>"b"</p></button>"c"</p></body></html>"#
+        );
+        // 表のセルの中の <p> も、セルの外の <p> を閉じない
+        assert_eq!(
+            parsed("<td><p>a<td><p>b"),
+            r#"<html><body><td><p>"a"<td><p>"b"</p></td></p></td></body></html>"#
+        );
+    }
+
+    #[test]
+    fn closes_list_items_but_keeps_nested_lists() {
+        assert_eq!(
+            parsed("<ul><li>a<li>b<ul><li>c<li>d</ul><li>e</ul>"),
+            concat!(
+                r#"<html><body><ul><li>"a"</li><li>"b"<ul><li>"c"</li><li>"d"</li></ul></li>"#,
+                r#"<li>"e"</li></ul></body></html>"#,
+            )
+        );
+        // リストでない要素は越えて閉じる
+        assert_eq!(
+            parsed("<ol><li>a<div>b<li>c"),
+            r#"<html><body><ol><li>"a"<div>"b"</div></li><li>"c"</li></ol></body></html>"#
+        );
+        // <li> の中で開いた <p> も、次の <li> の前に閉じる
+        assert_eq!(
+            parsed("<ul><li><p>a<li>b"),
+            r#"<html><body><ul><li><p>"a"</p></li><li>"b"</li></ul></body></html>"#
+        );
+        // 表のセルの中の <li>・<dd> は、セルの外の <li>・<dd> を閉じない
+        assert_eq!(
+            parsed("<ul><li>a<table><td><li>b"),
+            r#"<html><body><ul><li>"a"<table><td><li>"b"</li></td></table></li></ul></body></html>"#
+        );
+        assert_eq!(
+            parsed("<dl><dd>a<table><td><dt>b"),
+            r#"<html><body><dl><dd>"a"<table><td><dt>"b"</dt></td></table></dd></dl></body></html>"#
+        );
+        // <dd> と <dt> は互いに閉じ合う。<dl> は越えない
+        assert_eq!(
+            parsed("<dl><dt>a<dd>b<dl><dt>c</dl><dt>d</dl>"),
+            concat!(
+                r#"<html><body><dl><dt>"a"</dt><dd>"b"<dl><dt>"c"</dt></dl></dd>"#,
+                r#"<dt>"d"</dt></dl></body></html>"#,
+            )
+        );
+    }
+
+    #[test]
+    fn reopens_misnested_formatting_elements() {
+        // 練習問題 4-6 の例。</b> の前に </i> を、後ろに <i> を補う
+        assert_eq!(
+            parsed("<b>Bold <i>both</b> italic</i>"),
+            r#"<html><body><b>"Bold "<i>"both"</i></b><i>" italic"</i></body></html>"#
+        );
+        // 開き直すのは書式の要素だけで、外側から 3 個まで
+        assert_eq!(
+            parsed("<b><i><span><u><s><em>x</b>y"),
+            concat!(
+                r#"<html><body><b><i><span><u><s><em>"x"</em></s></u></span></i></b>"#,
+                r#"<i><u><s>"y"</s></u></i></body></html>"#,
+            )
+        );
+        // ブロックの要素の閉じタグでは、開き直さない
+        assert_eq!(
+            parsed("<div><b>x</div>y"),
+            r#"<html><body><div><b>"x"</b></div>"y"</body></html>"#
+        );
+        // 開き直した要素は、元の要素の属性もそのまま持つ
+        let tree = parse(r#"<b><a href="x">l</b>m</a>"#);
+        let body = tree.root().children().next().unwrap();
+        let reopened = body.children().nth(1).unwrap();
+        let NodeData::Element(element) = reopened.data() else {
+            panic!("要素ではない");
+        };
+        assert_eq!(element.attributes().collect::<Vec<_>>(), [("href", "x")]);
+    }
+
+    #[test]
+    fn limits_reopened_elements_on_crafted_pages() {
+        // <b> を M 個、<i> を N 個開いてから </b> を M 個並べても、開き直す節は閉じタグごとに 3 個まで
+        let (m, n) = (2_000, 2_000);
+        let html = format!("{}{}{}", "<b>".repeat(m), "<i>".repeat(n), "</b>".repeat(m));
+        let tree = parse(&html);
+        assert!(tree.nodes.len() <= 2 + m + n + MAX_REOPEN * m);
+    }
+
+    #[test]
+    fn finds_omitted_end_tags_quickly() {
+        // <p> を <button> の外に開き、中に <div> を 2 万段入れ子にしてから <hr> を 2 万個並べても、
+        // <hr> のたびに開いている要素をすべて調べない (調べると 4 億回比べることになる)
+        let html = format!(
+            "<p><button>{}{}",
+            "<div>".repeat(20_000),
+            "<hr>".repeat(20_000)
+        );
+        let tree = parse(&html);
+        assert_eq!(tree.nodes.len(), 4 + 20_000 + 20_000);
     }
 
     #[test]
@@ -785,8 +1078,8 @@ mod tests {
 
     #[test]
     fn handles_deep_nesting_without_recursion() {
-        // 閉じていない <p> が 10 万段の入れ子になっても、スタックはあふれない
-        let html = "<p>a".repeat(100_000);
+        // 閉じていない <span> が 10 万段の入れ子になっても、スタックはあふれない
+        let html = "<span>a".repeat(100_000);
         let tree = parse(&html);
         let mut depth = 0_usize;
         let mut max_depth = 0;

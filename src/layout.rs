@@ -1207,12 +1207,17 @@ mod tests {
         assert_eq!(find(&lay("a<br><br/><BR>b", WIDTH), "b").y, LINE2);
         // 段落の終わりが続くと、そのたびに VSTEP 空ける
         assert_eq!(
-            find(&lay("<p><p>a</p></p>b", WIDTH), "b").y,
+            find(&lay("<p>a</p><p></p>b", WIDTH), "b").y,
             LINE2 + VSTEP * 2.0
         );
         // 閉じタグを省いた <p> も、親が閉じるところで閉じる。開いていない </p> は無視する
         assert_eq!(find(&lay("<div><p>a</div>b", WIDTH), "b").y, LINE2 + VSTEP);
         assert_eq!(find(&lay("a</p>b", WIDTH), "b").y, LINE1);
+        // 次の <p> の開きタグでも閉じるので、段落の間を空ける (練習問題 4-2)。<p> の開きタグでは
+        // 行を変えないので、最初の段落の前の "x" は "hello" と同じ行
+        let display_list = lay("x<p>hello<p>world</p>", WIDTH);
+        assert_eq!(find(&display_list, "hello").y, LINE1);
+        assert_eq!(find(&display_list, "world").y, LINE2 + VSTEP);
         // 行の最初に空白は入れない
         assert_eq!(find(&lay("a<br> b", WIDTH), "b").x, HSTEP);
     }
@@ -1655,6 +1660,33 @@ mod tests {
             words_of(&lay("a < b<!-- c > d -->A>B", WIDTH)),
             ["a", "<", "b", "A>B"]
         );
+    }
+
+    #[test]
+    fn keeps_style_of_misnested_formatting_tags() {
+        // 練習問題 4-6。</b> のあとに <i> を開き直すので、"italic" は斜体のまま (太字ではない)
+        let display_list = lay("<b>Bold <i>both</b> italic</i> normal", WIDTH);
+        let font = |word| find(&display_list, word).font();
+        let bold = Font {
+            weight: Weight::Bold,
+            ..NORMAL
+        };
+        assert_eq!(font("Bold"), bold);
+        assert_eq!(
+            font("both"),
+            Font {
+                style: Style::Italic,
+                ..bold
+            }
+        );
+        assert_eq!(
+            font("italic"),
+            Font {
+                style: Style::Italic,
+                ..NORMAL
+            }
+        );
+        assert_eq!(font("normal"), NORMAL);
     }
 
     #[test]
